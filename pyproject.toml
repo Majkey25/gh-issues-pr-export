@@ -50,3 +50,6 @@ exclude = [".reference", "build", "dist", "*.egg-info", "export"]
 pythonVersion = "3.10"
 typeCheckingMode = "basic"
 reportMissingImports = true
+
+[tool.ty.src]
+exclude = [".reference", "build", "dist", "*.egg-info", "export"]

@@ -162,6 +162,9 @@ export/missing_attachments_<repo>.jsonl
 
 ## Contributing
 
+For Python type checking, install the `attachments` extra in your virtual
+environment and run `uvx --from ty==1.0.0 ty check`.
+
 Browser request regression checks use Node.js 24, with no npm dependencies:
 `node --test tests/browser-export.test.mjs`. They cover parallel lists, sibling
 cancellation, retry and comment-worker failure; CI runs them on every PR.
