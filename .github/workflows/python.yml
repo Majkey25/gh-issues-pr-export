@@ -44,13 +44,16 @@ jobs:
           cache: pip
 
       - name: Install tools
-        run: python -m pip install ".[attachments]" build pyright ruff
+        run: python -m pip install ".[attachments]" build pyright ruff ty==1.0.0
 
       - name: Ruff check
         run: ruff check .
 
       - name: Pyright check
         run: pyright --pythonpath "$pythonLocation/bin/python" .
+
+      - name: Type check with ty
+        run: python -m ty check
 
       - name: Compile Python
         run: python -m compileall cleanup_img_ext.py download_attachments.py export_issues_prs.py
