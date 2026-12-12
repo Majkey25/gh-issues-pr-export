@@ -22,29 +22,46 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Generator, Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from http.client import HTTPConnection
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import urljoin, urlsplit
 
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 MAX_DOWNLOADS = 1000
+MAX_MANIFEST_LINE_CHARS = 64 * 1024
 DOWNLOAD_TIMEOUT = 30
 EXPORT_TIMEOUT = 15 * 60
+RAW_INCOMPLETE = ".gh-export-incomplete"
 
+# Export and recovery must skip the same examples. Closing fences can be longer than the opening fence.
+MARKDOWN_LITERALS = (
+    r"^ {0,3}(?P<backticks>`{3,})[^`\n]*(?:\n|\Z).*?(?:^ {0,3}(?P=backticks)`*[ \t]*\r?$|\Z)"
+    r"|^ {0,3}(?P<tildes>~{3,}).*?(?:^ {0,3}(?P=tildes)~*[ \t]*\r?$|\Z)"
+    r"|(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)|<!--.*?-->"
+)
+# Consume quoted attributes whole and require exactly one src, excluding data-src.
+OTHER_ATTRIBUTES = r"""(?:[^<>"'\s]|\s(?!src\s*=)|"[^"]*"|'[^']*')*"""
 IMG_PATTERN = re.compile(
-    r"!\[[^\]]*\]\(\s*(?P<md_url>[^)\s]+)(?:\s+[\"\'][^\"\']*[\"\'])?\s*\)"
-    r"|<img\b[^>]*?\bsrc=(?:(?P<html_q>[\"\'])(?P<html_url>.*?)(?P=html_q)|(?P<html_url_unq>[^>\s]+))[^>]*?>",
-    re.IGNORECASE | re.DOTALL,
+    MARKDOWN_LITERALS
+    + r"""|(?<!\\)!\[[^\[\]]*\]\(\s*(?P<md_url>[^()\\\s<>]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)"""
+    rf"""|(?<!\\)<img(?=\s){OTHER_ATTRIBUTES}\ssrc\s*=\s*"""
+    r"""(?:"(?P<double_src>[^"<>\s]+)"|'(?P<single_src>[^'<>\s]+)'|(?P<bare_src>[^<>"'\s]+))"""
+    rf"(?=\s|/?>){OTHER_ATTRIBUTES}>",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
 )
 
 PR_CONTEXT_PATTERN = re.compile(
@@ -79,8 +96,9 @@ def export_path(root: Path, relative: str) -> Path:
     ):
         raise ValueError("Invalid export path")
     target = root.joinpath(*parts)
-    if not target.resolve().is_relative_to(root.resolve()):
-        raise ValueError("Export path escapes output root")
+    # A link to a sibling folder can redirect a refresh into an omitted item's assets.
+    if target.resolve() != root.resolve().joinpath(*parts):
+        raise ValueError("Export path redirects to another location")
     return target
 
 
@@ -90,13 +108,82 @@ def item_number(value: Any) -> int:
     return value
 
 
-def load_json(path: Path) -> Any:
-    with path.open("r", encoding="utf-8") as f:
-        return json.load(f)
+def load_rows(path: Path, *, comments: bool = False) -> list[dict[str, Any]]:
+    try:
+        with path.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in {path}. Fetch the repository again.") from exc
+    if comments and isinstance(data, dict):
+        for key in ("comments", "data"):
+            if isinstance(data.get(key), list):
+                data = data[key]
+                break
+    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+        raise ValueError(f"Expected a list of objects in {path}. Fetch the repository again.")
+    for row in data:
+        if (comments and "body" not in row) or (row.get("body") is not None and not isinstance(row["body"], str)):
+            raise ValueError(f"Invalid body in {path}. Fetch the repository again.")
+    if not comments and len({item_number(row.get("number")) for row in data}) != len(data):
+        raise ValueError(f"Duplicate issue or PR number in {path}. Fetch the repository again.")
+    return data
 
 
 def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
+
+
+@contextmanager
+def atomic_text(path: Path) -> Generator[TextIO, None, None]:
+    ensure_dir(path.parent)
+    descriptor, name = tempfile.mkstemp(dir=path.parent, suffix=".part")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            yield stream
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def manifest_lines(path: Path, *, skip_oversized: bool = False) -> Iterator[str]:
+    with path.open(encoding="utf-8") as stream:
+        while line := stream.readline(MAX_MANIFEST_LINE_CHARS + 1):
+            if len(line) <= MAX_MANIFEST_LINE_CHARS:
+                yield line
+            elif not skip_oversized:
+                raise ValueError("Attachment manifest line is too long")
+            else:
+                while line and not line.endswith("\n"):
+                    line = stream.readline(MAX_MANIFEST_LINE_CHARS + 1)
+
+
+def parse_attachment(line: str) -> dict[str, str]:
+    row = json.loads(line)
+    if not isinstance(row, dict) or any(
+        not isinstance(row.get(key), str) for key in ("url", "repo_slug", "local_path")
+    ) or any(not isinstance(value, str) for value in row.values()):
+        raise ValueError("Invalid attachment manifest row")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+_[A-Za-z0-9_.-]+", row["repo_slug"]):
+        raise ValueError("Invalid attachment repository slug")
+    if not re.fullmatch(r"assets/(?:issues|prs)/[1-9][0-9]*/[0-9]{3,}_[A-Za-z0-9._-]+", row["local_path"]):
+        raise ValueError("Invalid attachment asset path")
+    return row
+
+
+def omitted_attachments(path: Path, slug: str, issue_numbers: set[int], pr_numbers: set[int]) -> Iterator[str]:
+    if not path.exists():
+        return
+    for line in manifest_lines(path, skip_oversized=True):
+        try:
+            row = parse_attachment(line)
+            # Recovery uses the destination path, even for rows without kind or number metadata.
+            _, kind, number, _ = row["local_path"].split("/")
+            refreshed = int(number) in (issue_numbers if kind == "issues" else pr_numbers)
+        except ValueError:
+            # A fresh export replaces stale, unreadable records.
+            continue
+        if row["repo_slug"] == slug and not refreshed:
+            yield line
 
 
 def sanitize_name(name: str) -> str:
@@ -142,8 +229,6 @@ def get_auth_token() -> str | None:
         return token.strip()
     # Try gh auth token if available
     try:
-        import subprocess
-
         result = subprocess.run(
             ["gh", "auth", "token"],
             check=True,
@@ -291,7 +376,7 @@ def download_image(
                 last_exc = exc
                 continue
         if not _is_user_attachment(url):
-            eprint(f"WARN: Failed to download {url}: {last_exc}")
+            eprint(f"WARN: Image download failed ({type(last_exc).__name__}). Check the attachment retry list.")
         return False
     finally:
         temporary.unlink(missing_ok=True)
@@ -322,7 +407,6 @@ class ImageTracker:
         self.missing_cb = missing_cb
         self.counter = 0
         self.url_to_rel: dict[str, str] = {}
-        self.downloaded_paths: set[Path] = set()
 
     def get_local(self, url: str) -> str:
         if url in self.url_to_rel:
@@ -352,33 +436,27 @@ class ImageTracker:
                     # If rename fails, keep .img
                     pass
         self.stats.downloaded += 1
-        self.downloaded_paths.add(abs_path.resolve())
         rel = os.path.relpath(abs_path, self.md_dir)
         rel = rel.replace(os.sep, "/")
         self.url_to_rel[url] = rel
         return rel
 
-    def remove_stale(self) -> None:
-        if self.assets_dir.exists():
-            for path in self.assets_dir.iterdir():
-                if re.fullmatch(r"\d{3,}_[A-Za-z0-9._-]+", path.name) and path.resolve() not in self.downloaded_paths:
-                    export_path(self.assets_dir, path.name).unlink()
-
 
 def replace_images(text: str, tracker: ImageTracker) -> str:
     if not text:
         return ""
+    if "![" not in text and "<" not in text:
+        return text
 
-    def repl(match: re.Match) -> str:
-        url = match.group("md_url") or match.group("html_url") or match.group("html_url_unq")
-        if not url:
-            return match.group(0)
-        if url.startswith("data:"):
-            return match.group(0)
-        if not url.startswith("http://") and not url.startswith("https://"):
-            return match.group(0)
-        local = tracker.get_local(url)
-        return match.group(0).replace(url, local, 1)
+    def repl(match: re.Match[str]) -> str:
+        group = match.lastgroup
+        if group not in ("md_url", "double_src", "single_src", "bare_src"):
+            return match[0]
+        url = match[group]
+        if not url.startswith(("http://", "https://")):
+            return match[0]
+        start, end = match.span(group)
+        return text[match.start():start] + tracker.get_local(url) + text[end:match.end()]
 
     return IMG_PATTERN.sub(repl, text)
 
@@ -447,23 +525,13 @@ def extract_pr_fields(pr: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def load_comments(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
+def load_comments(path: Path, *, required: bool = False) -> list[dict[str, Any]]:
     try:
-        data = load_json(path)
-    except Exception as exc:
-        eprint(f"WARN: Failed to read {path}: {exc}")
+        return load_rows(path, comments=True)
+    except FileNotFoundError:
+        if required:
+            raise
         return []
-    if isinstance(data, list):
-        return data
-    # If gh api --paginate --slurp was used and returned list of pages
-    if isinstance(data, dict):
-        # Attempt to find list under common keys
-        for key in ("comments", "data"):
-            if isinstance(data.get(key), list):
-                return data[key]
-    return []
 
 
 def find_related_prs(texts: Iterable[str], pr_numbers: set, owner: str, repo: str) -> list[int]:
@@ -509,10 +577,35 @@ def format_related_links(numbers: list[int], base_url: str, label: str) -> str:
     return "\n".join(lines)
 
 
+def _stage_markdown(staged: Path, previous_dir: Path, content: str) -> None:
+    # Compare the exact bytes that the text writer would publish, including Windows newlines.
+    previous = export_path(previous_dir, staged.name)
+    try:
+        info = previous.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected a regular export file at {previous}")
+        if info.st_nlink == 1:
+            data = content.replace("\n", os.linesep).encode("utf-8")
+            if info.st_size == len(data):
+                try:
+                    with previous.open("rb") as stream:
+                        if stream.read(len(data) + 1) == data:
+                            return
+                except PermissionError:
+                    # The directory may still permit replacement of an unreadable file.
+                    pass
+    with atomic_text(staged) as output:
+        output.write(content)
+
+
 def write_issue_md(
     issue: dict[str, Any],
     comments: list[dict[str, Any]],
     out_dir: Path,
+    previous_dir: Path,
     assets_root: Path,
     related_prs: list[int],
     repo_url: str,
@@ -521,9 +614,7 @@ def write_issue_md(
     missing_cb,
 ) -> None:
     num = item_number(issue["number"])
-    md_path = export_path(out_dir, f"ISSUE-{num}.md")
-    assets_dir = export_path(assets_root, str(num))
-    tracker = ImageTracker(assets_dir, md_path.parent, token, stats, missing_cb)
+    tracker = ImageTracker(assets_root / str(num), out_dir, token, stats, missing_cb)
 
     desc = replace_images(issue["body"], tracker)
     if not desc.strip():
@@ -565,9 +656,7 @@ def write_issue_md(
         "",
     ]
 
-    ensure_dir(md_path.parent)
-    md_path.write_text("\n".join(content), encoding="utf-8")
-    tracker.remove_stale()
+    _stage_markdown(out_dir / f"ISSUE-{num}.md", previous_dir, "\n".join(content))
 
 
 def write_pr_md(
@@ -575,6 +664,7 @@ def write_pr_md(
     issue_comments: list[dict[str, Any]],
     review_comments: list[dict[str, Any]],
     out_dir: Path,
+    previous_dir: Path,
     assets_root: Path,
     related_issues: list[int],
     repo_url: str,
@@ -583,9 +673,7 @@ def write_pr_md(
     missing_cb,
 ) -> None:
     num = item_number(pr["number"])
-    md_path = export_path(out_dir, f"PR-{num}.md")
-    assets_dir = export_path(assets_root, str(num))
-    tracker = ImageTracker(assets_dir, md_path.parent, token, stats, missing_cb)
+    tracker = ImageTracker(assets_root / str(num), out_dir, token, stats, missing_cb)
 
     desc = replace_images(pr["body"], tracker)
     if not desc.strip():
@@ -630,28 +718,88 @@ def write_pr_md(
         "",
     ]
 
-    ensure_dir(md_path.parent)
-    md_path.write_text("\n".join(content), encoding="utf-8")
-    tracker.remove_stale()
+    _stage_markdown(out_dir / f"PR-{num}.md", previous_dir, "\n".join(content))
+
+
+def fetch_repo(repo: str, raw_root: Path) -> None:
+    slug = slugify_repo(repo)
+    raw_dir = export_path(raw_root, slug)
+    ensure_dir(raw_root)
+    with tempfile.TemporaryDirectory(dir=raw_root) as directory:
+        staged: list[tuple[Path, Path]] = []
+
+        def fetch(endpoint: str, relative: str, *, comments: bool = False) -> list[dict[str, Any]]:
+            target = export_path(raw_dir, relative)
+            args = ["gh", "api", "-X", "GET", f"repos/{repo}/{endpoint}", "-f", "per_page=100", "--paginate"]
+            if not comments:
+                args.extend(["-f", "state=all"])
+            with tempfile.NamedTemporaryFile(dir=directory, suffix=f"-{target.name}", delete=False) as stream:
+                subprocess.run(args, stdout=stream, check=True)
+            path = Path(stream.name)
+            rows = load_rows(path, comments=comments)
+            staged.append((path, target))
+            return rows
+
+        print(f"==> Fetching issues for {repo}", flush=True)
+        issues = fetch("issues", "issues.json")
+        print(f"==> Fetching PRs for {repo}", flush=True)
+        prs = fetch("pulls", "prs.json")
+        print(f"==> Fetching issue comments for {repo}", flush=True)
+        for issue in issues:
+            if "pull_request" not in issue:
+                number = issue["number"]
+                fetch(f"issues/{number}/comments", f"issue_comments/ISSUE-{number}.json", comments=True)
+        print(f"==> Fetching PR comments for {repo}", flush=True)
+        for pr in prs:
+            number = pr["number"]
+            fetch(f"issues/{number}/comments", f"pr_issue_comments/PR-{number}.json", comments=True)
+            fetch(f"pulls/{number}/comments", f"pr_review_comments/PR-{number}.json", comments=True)
+
+        # A stopped multi-file replacement must not look like a complete offline snapshot.
+        for folder in ("issue_comments", "pr_issue_comments", "pr_review_comments"):
+            ensure_dir(export_path(raw_dir, folder))
+        marker = export_path(raw_dir, RAW_INCOMPLETE)
+        marker.touch()
+        for path, target in staged:
+            os.replace(path, target)
+        marker.unlink()
 
 
 def process_repo(repo: str, raw_root: Path, out_root: Path, token: str | None) -> None:
-    owner, name = repo.split("/", 1)
     slug = slugify_repo(repo)
     raw_dir = raw_root / slug
+    if (raw_dir / RAW_INCOMPLETE).exists():
+        raise ValueError(f"Raw export for {repo} was interrupted. Fetch the repository again.")
 
     issues_path = raw_dir / "issues.json"
     prs_path = raw_dir / "prs.json"
     if not issues_path.exists() or not prs_path.exists():
         raise FileNotFoundError(f"Missing raw files for {repo}. Expected {issues_path} and {prs_path}.")
 
-    issues_raw = load_json(issues_path)
-    prs_raw = load_json(prs_path)
+    issues_raw = load_rows(issues_path)
+    prs_raw = load_rows(prs_path)
+    repo_dir = export_path(out_root, slug)
+    missing_path = export_path(out_root, f"missing_attachments_{slug}.jsonl")
+    ensure_dir(out_root)
+    with tempfile.TemporaryDirectory(dir=out_root) as directory:
+        staged = Path(directory)
+        issue_numbers, pr_numbers = _stage_repo(
+            repo, raw_dir, staged, repo_dir, token, issues_raw, prs_raw, missing_path,
+        )
+        _publish_repo(staged, repo_dir, issue_numbers, pr_numbers, missing_path)
+    if missing_path.stat().st_size:
+        print(f"[{repo}] Missing attachments list: {missing_path}", flush=True)
 
-    if not isinstance(issues_raw, list):
-        raise ValueError(f"{issues_path} is not a list. Make sure you used gh api --paginate.")
-    if not isinstance(prs_raw, list):
-        raise ValueError(f"{prs_path} is not a list. Make sure you used gh api --paginate.")
+
+def _stage_repo(
+    repo: str, raw_dir: Path, staged: Path, repo_dir: Path, token: str | None,
+    issues_raw: list[dict[str, Any]], prs_raw: list[dict[str, Any]], missing_path: Path,
+) -> tuple[set[int], set[int]]:
+    owner, name = repo.split("/", 1)
+    slug = slugify_repo(repo)
+    # GitHub's issues list also carries discussion counts for pull requests.
+    discussions = {row["number"] for rows in (issues_raw, prs_raw) for row in rows if row.get("comments")}
+    reviews = {pr["number"] for pr in prs_raw if pr.get("review_comments")}
 
     issues = [extract_issue_fields(i) for i in issues_raw if "pull_request" not in i]
     prs = [extract_pr_fields(p) for p in prs_raw]
@@ -661,10 +809,14 @@ def process_repo(repo: str, raw_root: Path, out_root: Path, token: str | None) -
 
     repo_url = f"https://github.com/{owner}/{name}"
 
-    issues_dir = export_path(out_root, f"{slug}/issues")
-    prs_dir = export_path(out_root, f"{slug}/prs")
-    assets_issues = export_path(out_root, f"{slug}/assets/issues")
-    assets_prs = export_path(out_root, f"{slug}/assets/prs")
+    issues_dir = staged / "issues"
+    prs_dir = staged / "prs"
+    issues_dir.mkdir()
+    prs_dir.mkdir()
+    previous_issues = export_path(repo_dir, "issues")
+    previous_prs = export_path(repo_dir, "prs")
+    assets_issues = staged / "assets/issues"
+    assets_prs = staged / "assets/prs"
 
     issue_comments_dir = raw_dir / "issue_comments"
     pr_issue_comments_dir = raw_dir / "pr_issue_comments"
@@ -691,7 +843,7 @@ def process_repo(repo: str, raw_root: Path, out_root: Path, token: str | None) -
             missing.append(
                 {
                     "repo": repo,
-                    "repo_slug": slugify_repo(repo),
+                    "repo_slug": slug,
                     "kind": kind,
                     "number": str(number),
                     "url": url,
@@ -704,7 +856,7 @@ def process_repo(repo: str, raw_root: Path, out_root: Path, token: str | None) -
     for issue in issues:
         num = issue["number"]
         comments_path = issue_comments_dir / f"ISSUE-{num}.json"
-        comments = load_comments(comments_path)
+        comments = load_comments(comments_path, required=num in discussions)
         related_prs = find_related_prs(
             [issue.get("body") or ""] + [c.get("body") or "" for c in comments],
             pr_numbers,
@@ -715,6 +867,7 @@ def process_repo(repo: str, raw_root: Path, out_root: Path, token: str | None) -
             issue,
             comments,
             issues_dir,
+            previous_issues,
             assets_issues,
             related_prs,
             repo_url,
@@ -729,14 +882,15 @@ def process_repo(repo: str, raw_root: Path, out_root: Path, token: str | None) -
         num = pr["number"]
         issue_comments_path = pr_issue_comments_dir / f"PR-{num}.json"
         review_comments_path = pr_review_comments_dir / f"PR-{num}.json"
-        issue_comments = load_comments(issue_comments_path)
-        review_comments = load_comments(review_comments_path)
+        issue_comments = load_comments(issue_comments_path, required=num in discussions)
+        review_comments = load_comments(review_comments_path, required=num in reviews)
         related_issues = find_related_issues(pr.get("body") or "", issue_numbers, owner, name)
         write_pr_md(
             pr,
             issue_comments,
             review_comments,
             prs_dir,
+            previous_prs,
             assets_prs,
             related_issues,
             repo_url,
@@ -752,17 +906,101 @@ def process_repo(repo: str, raw_root: Path, out_root: Path, token: str | None) -
         f"({stats.failed} failed)",
         flush=True,
     )
-    ensure_dir(out_root)
-    missing_path = export_path(out_root, f"missing_attachments_{slug}.jsonl")
-    with missing_path.open("w", encoding="utf-8") as f:
+    with atomic_text(staged / missing_path.name) as f:
         for row in missing:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    if missing:
-        print(f"[{repo}] Missing attachments list: {missing_path}", flush=True)
+            line = json.dumps(row, ensure_ascii=False) + "\n"
+            if len(line) > MAX_MANIFEST_LINE_CHARS:
+                raise ValueError(
+                    f"Attachment retry for {row['md_path']} exceeds {MAX_MANIFEST_LINE_CHARS} characters. "
+                    "Shorten the image URL and export again."
+                )
+            f.write(line)
+        # Preserve a final record without a newline, even at the recovery line limit.
+        f.writelines(omitted_attachments(missing_path, slug, issue_numbers, pr_numbers))
+    return issue_numbers, pr_numbers
+
+
+def _publish_repo(
+    staged: Path, repo_dir: Path, issues: set[int], prs: set[int], missing_path: Path,
+) -> None:
+    # Keep replaced files until the matching retry list is installed. Never swap a
+    # whole export directory: it may also contain omitted items or local notes.
+    backups = Path(tempfile.mkdtemp(dir=missing_path.parent))
+    rollback = ExitStack()
+
+    def prepare_dir(path: Path) -> None:
+        if not path.exists():
+            prepare_dir(path.parent)
+            path.mkdir()
+            rollback.callback(path.rmdir)
+
+    def undo_move(origin: Path, target: Path, saved: Path | None) -> None:
+        # A signal can arrive as replace returns. The origin disappears only after the rename.
+        if origin.exists():
+            return
+        if saved is None:
+            target.unlink()
+        else:
+            saved.replace(target)
+
+    def install(source: Path | None, target: Path) -> None:
+        try:
+            mode = target.lstat().st_mode
+        except FileNotFoundError:
+            if source is not None:
+                prepare_dir(target.parent)
+                rollback.callback(undo_move, source, target, None)
+                source.replace(target)
+            return
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"Expected a regular export file at {target}")
+        saved = backups / target.relative_to(missing_path.parent)
+        ensure_dir(saved.parent)
+        if source is None:
+            rollback.callback(undo_move, target, target, saved)
+            target.replace(saved)
+        else:
+            try:
+                saved.hardlink_to(target)
+            except OSError:
+                shutil.copy2(target, saved)
+            rollback.callback(undo_move, source, target, saved)
+            source.replace(target)
+
+    try:
+        for kind, numbers in (("issues", issues), ("prs", prs)):
+            markdown = export_path(repo_dir, kind)
+            for source in list((staged / kind).iterdir()):
+                install(source, export_path(markdown, source.name))
+
+            assets = export_path(repo_dir, f"assets/{kind}")
+            staged_assets = staged / "assets" / kind
+            if not assets.exists() and not staged_assets.exists():
+                continue
+            for number in numbers:
+                target_dir = export_path(assets, str(number))
+                new_dir = staged_assets / str(number)
+                if target_dir.exists():
+                    for old in list(target_dir.iterdir()):
+                        if re.fullmatch(r"\d{3,}_[A-Za-z0-9._-]+", old.name) and not (new_dir / old.name).exists():
+                            install(None, export_path(target_dir, old.name))
+                if new_dir.exists():
+                    for image in list(new_dir.iterdir()):
+                        install(image, export_path(target_dir, image.name))
+        install(staged / missing_path.name, missing_path)
+    except BaseException:
+        try:
+            rollback.close()
+        except OSError as exc:
+            raise OSError(f"Could not restore the previous export. Backups remain in {backups}") from exc
+        shutil.rmtree(backups)
+        raise
+    shutil.rmtree(backups)
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Export GitHub Issues/PRs to Markdown")
+    p.add_argument("--fetch", action="store_true", help="Fetch raw JSON with gh before generating Markdown")
     p.add_argument(
         "--repo",
         action="append",
@@ -788,15 +1026,15 @@ def main() -> int:
     raw_root = Path(args.raw_root)
     out_root = Path(args.out_root)
 
-    for repo in args.repo:
-        if "/" not in repo:
-            eprint(f"ERROR: Invalid repo format: {repo}")
-            return 1
-        try:
+    try:
+        if args.fetch:
+            for repo in args.repo:
+                fetch_repo(repo, raw_root)
+        for repo in args.repo:
             process_repo(repo, raw_root, out_root, token)
-        except (OSError, ValueError) as exc:
-            eprint(f"ERROR: {exc}")
-            return 1
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        eprint(f"ERROR: {exc}")
+        return 1
 
     return 0
 

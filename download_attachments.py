@@ -9,19 +9,20 @@ Requires Playwright with a persistent profile (user logs in once).
 from __future__ import annotations
 
 import argparse
-import json
-import os
-import re
-import tempfile
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from export_issues_prs import MAX_DOWNLOADS, DownloadBudget, download_image, export_path
-
-MAX_MANIFEST_LINE_CHARS = 64 * 1024
+from export_issues_prs import (
+    MAX_DOWNLOADS,
+    DownloadBudget,
+    atomic_text,
+    download_image,
+    export_path,
+    manifest_lines,
+    parse_attachment,
+)
 
 
 @dataclass(frozen=True)
@@ -29,14 +30,6 @@ class MissingAttachment:
     manifest: Path
     data: dict[str, str]
     line: str
-
-
-def manifest_lines(path: Path) -> Iterator[str]:
-    with path.open(encoding="utf-8") as stream:
-        while line := stream.readline(MAX_MANIFEST_LINE_CHARS + 1):
-            if len(line) > MAX_MANIFEST_LINE_CHARS:
-                raise ValueError("Attachment manifest line is too long")
-            yield line
 
 
 def parse_args() -> argparse.Namespace:
@@ -54,15 +47,7 @@ def load_missing(out_root: Path) -> list[MissingAttachment]:
         for line in manifest_lines(manifest):
             if not line.strip():
                 continue
-            row = json.loads(line)
-            if not isinstance(row, dict) or any(
-                not isinstance(row.get(key), str) for key in ("url", "repo_slug", "local_path")
-            ) or any(not isinstance(value, str) for value in row.values()):
-                raise ValueError("Invalid attachment manifest row")
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+_[A-Za-z0-9_.-]+", row["repo_slug"]):
-                raise ValueError("Invalid attachment repository slug")
-            if not re.fullmatch(r"assets/(?:issues|prs)/[1-9][0-9]*/[0-9]{3,}_[A-Za-z0-9._-]+", row["local_path"]):
-                raise ValueError("Invalid attachment asset path")
+            row = parse_attachment(line)
             export_path(out_root, f"{row['repo_slug']}/{row['local_path']}")
             rows.append(MissingAttachment(manifest, row, line))
             if len(rows) == MAX_DOWNLOADS:
@@ -78,17 +63,11 @@ def save_remaining(out_root: Path, completed: dict[Path, set[str]]) -> int:
         if not successful:
             remaining += sum(bool(line.strip()) for line in manifest_lines(manifest))
             continue
-        descriptor, name = tempfile.mkstemp(dir=out_root, suffix=".part")
-        temporary = Path(name)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                for line in manifest_lines(manifest):
-                    if line not in successful:
-                        output.write(line)
-                        remaining += bool(line.strip())
-            os.replace(temporary, manifest)
-        finally:
-            temporary.unlink(missing_ok=True)
+        with atomic_text(manifest) as output:
+            for line in manifest_lines(manifest):
+                if line not in successful:
+                    output.write(line)
+                    remaining += bool(line.strip())
     return remaining
 
 
