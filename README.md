@@ -116,6 +116,16 @@ uv pip install -r requirements-download.txt
 ```
 
 ## Output Structure
+
+Both launchers use `--fetch` to stage one repository's raw JSON under `EXPORT_RAW_ROOT`.
+If a request fails or returns invalid JSON, the previous files for that repository stay in place.
+If replacement is interrupted, rerun the launcher before regenerating Markdown from the raw files.
+Running `export_issues_prs.py` without `--fetch` uses the saved JSON.
+
+Each export prepares the Markdown, images and attachment retry list together before updating a repository.
+Unchanged Markdown keeps its modification time unless the file has multiple hard links.
+Use one writer per output folder. After a power loss or forced termination, rerun the export and check the files before sharing.
+
 ```
 export/
   OWNER_REPO/
@@ -151,7 +161,7 @@ export/missing_attachments_<repo>.jsonl
 - Image downloads accept only public HTTP(S) destinations, including redirects, and connect directly without proxy settings.
 - Downloads are limited to 25 MiB per image, 512 MiB and 1,000 images per repository or recovery run, with a 15-minute budget and 30-second socket/response limits. DNS resolution follows OS timeouts. Failed images are listed for recovery.
 - Recovery processes up to 1,000 pending rows at a time. Successful rows are removed atomically from each manifest; failures and unprocessed rows remain for another run.
-- Re-exporting an item refreshes its images and removes obsolete generated image files. Items absent from the raw input remain in the export tree; use a new output directory when sharing only current items.
+- Re-exporting an item refreshes its images, removes obsolete generated images and replaces its retry records. Items absent from the raw input keep their Markdown, images and pending retries. Use a new output directory when sharing only current items.
 - Browser exports stop at 16 MiB per API response, 64 MiB of aggregate API data or ZIP input, or 50,000 aggregate rows. Use the CLI for larger exports.
 
 ## Troubleshooting
@@ -159,6 +169,8 @@ export/missing_attachments_<repo>.jsonl
 - `ERROR: missing command: uv` -> Install `uv`.
 - `ERROR: missing command: python` -> Rerun after `uv` setup.
 - Missing images -> Run Step 3 (attachments downloader).
+- An attachment retry record exceeds 65,536 characters -> Shorten the image URL in the reported item and rerun the export. The previous report stays in place.
+- The export path redirects to another location -> Choose an output folder without links between repository or item folders.
 
 ## Contributing
 

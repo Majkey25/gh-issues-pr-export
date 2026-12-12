@@ -68,83 +68,9 @@ if [ -z "$GH_TOKEN" ]; then
   export GH_TOKEN
 fi
 
-mkdir -p "$RAW_ROOT"
-
-gh_api_to_file() {
-  local output="$1" temporary
-  shift
-  temporary="$(mktemp "${output}.XXXXXX")"
-  if gh api "$@" > "$temporary"; then
-    mv -- "$temporary" "$output"
-  else
-    rm -f -- "$temporary"
-    return 1
-  fi
-}
-
+repo_args=()
 for repo in "${REPOS[@]}"; do
-  if [[ "$repo" != */* ]]; then
-    echo "ERROR: invalid repo format: $repo (expected OWNER/REPO)" >&2
-    exit 1
-  fi
-
-  owner="${repo%%/*}"
-  name="${repo##*/}"
-  slug="${owner}_${name}"
-  base="${RAW_ROOT}/${slug}"
-
-  mkdir -p "$base/issue_comments" "$base/pr_issue_comments" "$base/pr_review_comments"
-
-  echo "==> Fetching issues for $repo"
-  gh_api_to_file "$base/issues.json" -X GET "repos/${owner}/${name}/issues" -f state=all -f per_page=100 --paginate
-
-  echo "==> Fetching PRs for $repo"
-  gh_api_to_file "$base/prs.json" -X GET "repos/${owner}/${name}/pulls" -f state=all -f per_page=100 --paginate
-
-  echo "==> Fetching issue comments for $repo"
-  OWNER="$owner" REPO="$name" BASE="$base" python3 - <<'PY'
-import json, os, subprocess, tempfile
-
-def gh_api_to_file(endpoint, output):
-    descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(output))
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as target:
-            subprocess.run(
-                ["gh", "api", "-X", "GET", endpoint, "-f", "per_page=100", "--paginate"],
-                check=True,
-                stdout=target,
-            )
-        os.replace(temporary, output)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-owner = os.environ["OWNER"]
-repo = os.environ["REPO"]
-base = os.environ["BASE"]
-
-with open(f"{base}/issues.json", "r", encoding="utf-8") as f:
-    issues = json.load(f)
-
-for issue in issues:
-    if "pull_request" in issue:
-        continue
-    num = issue["number"]
-    out = f"{base}/issue_comments/ISSUE-{num}.json"
-    gh_api_to_file(f"repos/{owner}/{repo}/issues/{num}/comments", out)
-
-with open(f"{base}/prs.json", "r", encoding="utf-8") as f:
-    prs = json.load(f)
-
-for pr in prs:
-    num = pr["number"]
-    out_issue = f"{base}/pr_issue_comments/PR-{num}.json"
-    gh_api_to_file(f"repos/{owner}/{repo}/issues/{num}/comments", out_issue)
-
-    out_review = f"{base}/pr_review_comments/PR-{num}.json"
-    gh_api_to_file(f"repos/{owner}/{repo}/pulls/{num}/comments", out_review)
-PY
-
+  repo_args+=(--repo "$repo")
 done
 
 # Create venv via uv (if not exists) and install requirements
@@ -158,9 +84,9 @@ fi
 
 # Generate Markdown and download images
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-.venv/bin/python "$SCRIPT_DIR/export_issues_prs.py" \
+.venv/bin/python "$SCRIPT_DIR/export_issues_prs.py" --fetch \
   --raw-root "$RAW_ROOT" \
   --out-root "$OUT_ROOT" \
-  $(printf -- "--repo %q " "${REPOS[@]}")
+  "${repo_args[@]}"
 
 echo "Done. Output is in $OUT_ROOT/" 

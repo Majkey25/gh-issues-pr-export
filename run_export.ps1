@@ -82,22 +82,6 @@ function Ensure-UvVenv {
   return $pyPath
 }
 
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
-function GhApiToFile {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string[]]$GhArgs,
-    [Parameter(Mandatory = $true)]
-    [string]$OutPath
-  )
-  $output = & gh @GhArgs
-  if ($LASTEXITCODE -ne 0) {
-    throw "ERROR: gh api failed with exit code $LASTEXITCODE; raw file preserved: $OutPath"
-  }
-  [System.IO.File]::WriteAllText($OutPath, $output, $utf8NoBom)
-}
-
 Require-Command gh
 
 # Ensure gh auth
@@ -115,52 +99,6 @@ if (-not $Env:GH_TOKEN -or $Env:GH_TOKEN.Trim() -eq "") {
   }
 }
 
-New-Item -ItemType Directory -Force -Path $RawRoot | Out-Null
-
-foreach ($repo in $Repos) {
-  if ($repo -notmatch "/") {
-    throw "ERROR: invalid repo format: $repo (expected OWNER/REPO)"
-  }
-
-  $parts = $repo.Split("/", 2)
-  $owner = $parts[0]
-  $name = $parts[1]
-  $slug = "${owner}_${name}"
-  $base = Join-Path $RawRoot $slug
-
-  New-Item -ItemType Directory -Force -Path (Join-Path $base "issue_comments") | Out-Null
-  New-Item -ItemType Directory -Force -Path (Join-Path $base "pr_issue_comments") | Out-Null
-  New-Item -ItemType Directory -Force -Path (Join-Path $base "pr_review_comments") | Out-Null
-
-  Write-Host "==> Fetching issues for $repo"
-  $issuesPath = Join-Path $base "issues.json"
-  GhApiToFile -GhArgs @("api", "-X", "GET", "repos/$owner/$name/issues", "-f", "state=all", "-f", "per_page=100", "--paginate") -OutPath $issuesPath
-
-  Write-Host "==> Fetching PRs for $repo"
-  $prsPath = Join-Path $base "prs.json"
-  GhApiToFile -GhArgs @("api", "-X", "GET", "repos/$owner/$name/pulls", "-f", "state=all", "-f", "per_page=100", "--paginate") -OutPath $prsPath
-
-  Write-Host "==> Fetching issue comments for $repo"
-  $issues = Get-Content $issuesPath -Raw | ConvertFrom-Json
-  foreach ($issue in $issues) {
-    if ($issue.PSObject.Properties.Match("pull_request").Count -gt 0) { continue }
-    $num = $issue.number
-    $out = Join-Path (Join-Path $base "issue_comments") "ISSUE-$num.json"
-    GhApiToFile -GhArgs @("api", "-X", "GET", "repos/$owner/$name/issues/$num/comments", "-f", "per_page=100", "--paginate") -OutPath $out
-  }
-
-  Write-Host "==> Fetching PR comments for $repo"
-  $prs = Get-Content $prsPath -Raw | ConvertFrom-Json
-  foreach ($pr in $prs) {
-    $num = $pr.number
-    $outIssue = Join-Path (Join-Path $base "pr_issue_comments") "PR-$num.json"
-    GhApiToFile -GhArgs @("api", "-X", "GET", "repos/$owner/$name/issues/$num/comments", "-f", "per_page=100", "--paginate") -OutPath $outIssue
-
-    $outReview = Join-Path (Join-Path $base "pr_review_comments") "PR-$num.json"
-    GhApiToFile -GhArgs @("api", "-X", "GET", "repos/$owner/$name/pulls/$num/comments", "-f", "per_page=100", "--paginate") -OutPath $outReview
-  }
-}
-
 $py = Ensure-UvVenv
 $scriptPath = Join-Path $PSScriptRoot "export_issues_prs.py"
 
@@ -170,7 +108,7 @@ foreach ($repo in $Repos) {
   $repoArgs += $repo
 }
 
-$pyArgs = @($scriptPath, "--raw-root", $RawRoot, "--out-root", $OutRoot) + $repoArgs
+$pyArgs = @($scriptPath, "--fetch", "--raw-root", $RawRoot, "--out-root", $OutRoot) + $repoArgs
 & $py @pyArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

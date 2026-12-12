@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -98,6 +99,30 @@ class DownloadAuthTest(unittest.TestCase):
             self.assertEqual(1, len(self.requests))
             self.assertEqual([], list(Path(directory).iterdir()))
 
+    def test_export_rewrites_only_the_image_destination_when_urls_repeat(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "export_issues_prs.public_connection", side_effect=self.local_connection,
+        ):
+            root = Path(directory)
+            raw = root / "raw/fixture_repo"
+            comments = raw / "pr_review_comments/PR-2.json"
+            comments.parent.mkdir(parents=True)
+            url = "https://github.com/user-attachments/assets/image"
+            body = f'{url} [![{url}](  {url} "{url}" )]({url}) [{url}]({url})'
+            review = f'<img alt="{url}" data-src="{url}" src="{url}"> <img src={url}>'
+            (raw / "issues.json").write_text("[]", encoding="utf-8")
+            (raw / "prs.json").write_text(json.dumps([{"number": 2, "body": body}]), encoding="utf-8")
+            comments.write_text(json.dumps([{"body": review}]), encoding="utf-8")
+
+            process_repo("fixture/repo", root / "raw", root / "out", None)
+            md = root / "out/fixture_repo/prs/PR-2.md"
+            text = md.read_text(encoding="utf-8")
+            local = "../assets/prs/2/001_image.png"
+            self.assertIn(f'{url} [![{url}](  {local} "{url}" )]({url}) [{url}]({url})', text)
+            self.assertIn(f'<img alt="{url}" data-src="{url}" src="{local}"> <img src={local}>', text)
+            self.assertEqual(1, len(self.requests))
+            self.assertEqual(b"\x89PNG\r\n\x1a\ncomplete", (md.parent / local).read_bytes())
+
     def test_reexport_refreshes_replaced_assets_and_removes_unreferenced_assets(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch(
             "export_issues_prs.public_connection", side_effect=self.local_connection,
@@ -123,6 +148,38 @@ class DownloadAuthTest(unittest.TestCase):
             manifest.write_text("stale", encoding="utf-8")
             process_repo("fixture/repo", root / "raw", out, None)
             self.assertEqual("", manifest.read_text(encoding="utf-8"))
+
+    def test_manifest_replace_failure_restores_markdown_and_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "export_issues_prs.public_connection", side_effect=self.local_connection,
+        ):
+            root = Path(directory)
+            raw, out = root / "raw/fixture_repo", root / "out"
+            raw.mkdir(parents=True)
+            issues, prs = raw / "issues.json", raw / "prs.json"
+            issues.write_text('[{"number":1,"body":"![a](http://example.com/old/image) '
+                              '![b](http://example.com/old/stale.png)"}]', encoding="utf-8")
+            prs.write_text("[]", encoding="utf-8")
+            process_repo("fixture/repo", root / "raw", out, None)
+            assets = out / "fixture_repo/assets/issues/1"
+            (assets / "notes.txt").write_bytes(b"keep")
+
+            def snapshot() -> dict[Path, bytes | None]:
+                return {path.relative_to(out): path.read_bytes() if path.is_file() else None for path in out.rglob("*")}
+
+            saved = snapshot()
+            issues.write_text('[{"number":1,"body":"![a](http://example.com/new/image)"}]', encoding="utf-8")
+            prs.write_text('[{"number":2,"body":"![c](http://example.com/new/photo.png)"}]', encoding="utf-8")
+            replace = os.replace
+
+            def refuse_manifest(source: str | Path, target: Path) -> None:
+                if target == out / "missing_attachments_fixture_repo.jsonl":
+                    raise OSError("manifest locked")
+                replace(source, target)
+
+            with patch("os.replace", side_effect=refuse_manifest), self.assertRaisesRegex(OSError, "manifest locked"):
+                process_repo("fixture/repo", root / "raw", out, None)
+            self.assertEqual(saved, snapshot())
 
     def test_dns_address_is_pinned_and_tls_keeps_original_hostname(self) -> None:
         addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
