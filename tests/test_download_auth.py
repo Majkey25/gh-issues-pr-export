@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import socket
 import tempfile
 import threading
@@ -170,14 +169,14 @@ class DownloadAuthTest(unittest.TestCase):
             saved = snapshot()
             issues.write_text('[{"number":1,"body":"![a](http://example.com/new/image)"}]', encoding="utf-8")
             prs.write_text('[{"number":2,"body":"![c](http://example.com/new/photo.png)"}]', encoding="utf-8")
-            replace = os.replace
+            replace = Path.replace
 
-            def refuse_manifest(source: str | Path, target: Path) -> None:
+            def refuse_manifest(source: Path, target: Path) -> Path:
                 if target == out / "missing_attachments_fixture_repo.jsonl":
                     raise OSError("manifest locked")
-                replace(source, target)
+                return replace(source, target)
 
-            with patch("os.replace", side_effect=refuse_manifest), self.assertRaisesRegex(OSError, "manifest locked"):
+            with patch.object(Path, "replace", refuse_manifest), self.assertRaisesRegex(OSError, "manifest locked"):
                 process_repo("fixture/repo", root / "raw", out, None)
             self.assertEqual(saved, snapshot())
 

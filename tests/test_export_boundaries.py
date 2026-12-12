@@ -120,20 +120,21 @@ class ExportBoundaryTest(unittest.TestCase):
                 added = out / "fixture_repo/prs/PR-2.md"
                 issues.write_text('[{"number":1,"body":"new body"}]', encoding="utf-8")
                 prs.write_text('[{"number":2}]', encoding="utf-8")
-                replace = os.replace
+                replace = Path.replace
                 interrupted = False
 
-                def interrupt(source: Path, target: Path) -> None:
+                def interrupt(source: Path, target: Path) -> Path:
                     nonlocal interrupted
-                    replace(source, target)
+                    result = replace(source, target)
                     moved = source == stale if operation == "remove" else target == {
                         "replace": report, "create": added, "manifest": original.manifest,
                     }[operation]
                     if moved and not interrupted:
                         interrupted = True
                         raise InterruptedError("after rename")
+                    return result
 
-                with patch("os.replace", side_effect=interrupt), self.assertRaises(InterruptedError):
+                with patch.object(Path, "replace", interrupt), self.assertRaises(InterruptedError):
                     process_repo("fixture/repo", root / "raw", out, None)
                 self.assertEqual(saved, report.read_bytes())
                 self.assertFalse(added.exists())
