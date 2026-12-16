@@ -117,6 +117,21 @@ uv pip install -r requirements-download.txt
 
 ## Output Structure
 
+**Choose the input first.** Use `--fetch` for a fresh snapshot. To change the Markdown layout while keeping the same conversations, rerun [the exporter](export_issues_prs.py) against the saved JSON without `--fetch`.
+
+```mermaid
+flowchart TD
+    GH["GitHub via gh"] -->|With --fetch| Raw["Raw JSON snapshot"]
+    Raw --> Issues["Issues and discussion"]
+    Raw --> PRs["PRs, discussion and review comments"]
+    Issues --> Stage["Stage Markdown and assets"]
+    PRs --> Stage
+    Stage --> Out["Publish repository output"]
+    Stage --> Missing["Missing attachment report"]
+```
+
+If a PR is missing an inline comment, check `pr_review_comments/PR-<number>.json`. General conversation lives in `pr_issue_comments/`. For missing images, check `missing_attachments_<repo>.jsonl` before fetching the discussions again.
+
 Both launchers use `--fetch` to stage one repository's raw JSON under `EXPORT_RAW_ROOT`.
 If a request fails or returns invalid JSON, the previous files for that repository stay in place.
 If replacement is interrupted, rerun the launcher before regenerating Markdown from the raw files.
