@@ -189,6 +189,9 @@ export/missing_attachments_<repo>.jsonl
 
 ## Contributing
 
+Anyone can contribute. See [Contributing](CONTRIBUTING.md) for the fork-and-PR process and how to check your change.
+
+
 For Python type checking, install the `attachments` extra in your virtual
 environment and run `uvx --from ty==1.0.0 ty check`.
 
