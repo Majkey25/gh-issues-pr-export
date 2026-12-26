@@ -198,7 +198,9 @@ environment and run `uvx --from ty==1.0.0 ty check`.
 ### Browser exporter
 
 The browser UI uses Solid 2 and TypeScript. A Web Worker formats Markdown and
-raw JSON, then uses a local Rust WebAssembly module to create the ZIP. GitHub
+raw JSON, then uses a local Rust WebAssembly module to create the ZIP.
+If the browser blocks workers or WebAssembly, the app loads a local JSZip
+fallback and reuses the data it already fetched. GitHub
 Pages publishes only `dist/web`. No browser assets load from a third-party CDN.
 
 Use Node.js 24 or later, Python 3, and stable Rust with rustup. The CLI and

@@ -5,6 +5,11 @@ import type { ExportData } from "./export.ts";
 self.onmessage = async (event: MessageEvent<{ data: ExportData; includeRaw: boolean }>) => {
   try {
     await init();
+  } catch {
+    self.postMessage({ unavailable: true });
+    return;
+  }
+  try {
     const { data, includeRaw } = event.data;
     const archive = buildZip(data, includeRaw);
     self.postMessage({ archive }, { transfer: [archive.buffer] });

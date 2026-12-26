@@ -5,8 +5,16 @@ import test from 'node:test';
 import { initSync } from '../docs/archive/target/pkg/export_zip.js';
 import { buildZip, exportFiles } from '../docs/src/archive.ts';
 import { CONFIG } from '../docs/src/export.ts';
+import { fallbackZip } from '../docs/src/fallback.ts';
 
 initSync({ module: await readFile(new URL('../docs/archive/target/pkg/export_zip_bg.wasm', import.meta.url)) });
+
+test('the local fallback preserves archive paths and content without another API request', async () => {
+  for (const raw of [true, false]) {
+    const blob = await fallbackZip(fixture, raw, now);
+    assert.deepEqual(unpack(new Uint8Array(await blob.arrayBuffer())), unpack(buildZip(fixture, raw, now)));
+  }
+});
 const now = new Date('2026-03-12T10:12:14Z');
 const issue = { number: 1, title: 'Příliš žluťoučký 🦊', state: 'open', body: '  Test  ' };
 const pr = { number: 2, title: 'Update', state: 'closed' };

@@ -2,28 +2,40 @@ import { createSignal, For } from "solid-js";
 import { render } from "@solidjs/web";
 import { initialState, repoSlug, runExport, type ExportData } from "./export.ts";
 
-async function downloadZip(data: ExportData, includeRaw: boolean) {
-  const worker = new Worker(new URL("./archive.worker.ts", import.meta.url), { type: "module" });
+async function workerZip(data: ExportData, includeRaw: boolean) {
+  let worker: Worker;
   try {
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      worker.onerror = worker.onmessageerror = () => reject(new Error("Could not load the ZIP worker. Reload the page and try again."));
+    worker = new Worker(new URL("./archive.worker.ts", import.meta.url), { type: "module" });
+  } catch {
+    return null;
+  }
+  try {
+    return await new Promise<Blob | null>((resolve, reject) => {
+      worker.onerror = worker.onmessageerror = () => resolve(null);
       worker.onmessage = event => {
-        if (event.data.error) reject(new Error(event.data.error));
+        if (event.data.unavailable) resolve(null);
+        else if (event.data.error) reject(new Error(event.data.error));
         else resolve(new Blob([event.data.archive], { type: "application/zip" }));
       };
       worker.postMessage({ data, includeRaw });
     });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${repoSlug(data.repo)}-github-export.zip`;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
   } finally {
     worker.terminate();
   }
+}
+
+async function downloadZip(data: ExportData, includeRaw: boolean) {
+  // Keep the already fetched data if a browser policy blocks workers or WebAssembly.
+  const blob = await workerZip(data, includeRaw)
+    ?? await (await import("./fallback.ts")).fallbackZip(data, includeRaw);
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${repoSlug(data.repo)}-github-export.zip`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 }
 
 function Exporter() {
