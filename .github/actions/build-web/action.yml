@@ -1,0 +1,23 @@
+name: Build the browser exporter
+description: Compile the Solid frontend and Rust ZIP worker on Linux x86-64.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: "24"
+        cache: npm
+    - name: Set up WebAssembly
+      shell: bash
+      run: |
+        set -euo pipefail
+        rustup target add wasm32-unknown-unknown
+        version=0.2.131
+        package=wasm-bindgen-$version-x86_64-unknown-linux-musl
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$package.tar.gz" -o bindgen.tar.gz
+        echo "98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862  bindgen.tar.gz" | sha256sum -c -
+        tar -xzf bindgen.tar.gz "$package/wasm-bindgen"
+        echo "$RUNNER_TEMP/$package" >> "$GITHUB_PATH"
+    - run: npm ci && npm run build && npm test
+      shell: bash
