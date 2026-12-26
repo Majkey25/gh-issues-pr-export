@@ -195,9 +195,30 @@ Anyone can contribute. See [Contributing](CONTRIBUTING.md) for the fork-and-PR p
 For Python type checking, install the `attachments` extra in your virtual
 environment and run `uvx --from ty==1.0.0 ty check`.
 
-Browser request regression checks use Node.js 24, with no npm dependencies:
-`node --test tests/browser-export.test.mjs`. They cover parallel lists, sibling
-cancellation, retry and comment-worker failure; CI runs them on every PR.
+### Browser exporter
+
+The browser UI uses Solid 2 and TypeScript. A Web Worker formats Markdown and
+raw JSON, then uses a local Rust WebAssembly module to create the ZIP. GitHub
+Pages publishes only `dist/web`. No browser assets load from a third-party CDN.
+
+Use Node.js 24 or later, Python 3, and stable Rust with rustup. The CLI and
+crate versions of wasm-bindgen must match.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.131 --locked
+npm ci
+npm run build
+npm test
+npm run preview
+```
+
+For development, `npm run dev` builds the Rust module before starting Vite.
+Run `npm run wasm` after Rust changes. The request regressions also run
+independently with `node --test tests/browser-export.test.mjs`. The archive tests
+read the compiled ZIP output with Python to verify file names, CRCs, Markdown,
+comments, raw data, timestamps and size limits.
+
 - Open an issue for bugs or feature requests.
 - PRs are welcome. Keep changes focused and add notes in the PR description.
 

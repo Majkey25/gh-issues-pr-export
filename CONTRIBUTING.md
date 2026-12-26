@@ -10,7 +10,7 @@ Search existing issues and PRs. For a small fix, fork the repository, branch fro
 
 Start with the [README](README.md) for the applicable setup and distribution. Test the changed behavior and check one nearby case that should stay the same. Add a regression test when practical.
 
-Run `node --test tests/browser-export.test.mjs` as described in the README. For exporter changes, compare Markdown output against a made-up public issue with a comment; do not upload private exports.
+Run `npm run build` and `npm test` after following the browser setup in the README. For exporter changes, compare Markdown output against a made-up public issue with a comment; do not upload private exports.
 
 ## What to put in the PR
 

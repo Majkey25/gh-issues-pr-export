@@ -29,3 +29,7 @@ __pycache__/
 # OS junk
 .DS_Store
 Thumbs.db
+
+# Browser build
+node_modules/
+docs/archive/target/

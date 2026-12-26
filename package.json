@@ -1,0 +1,24 @@
+{
+  "name": "gh-issues-pr-export",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "wasm": "cargo build --manifest-path docs/archive/Cargo.toml --target wasm32-unknown-unknown --release --locked && wasm-bindgen --target web --remove-name-section --out-dir docs/archive/target/pkg docs/archive/target/wasm32-unknown-unknown/release/export_zip.wasm",
+    "dev": "npm run wasm && vite",
+    "build": "npm run wasm && tsc --noEmit && vite build",
+    "test": "node --test tests/browser-*.test.mjs",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@solidjs/web": "2.0.6",
+    "solid-js": "2.0.6"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "3.0.1",
+    "typescript": "7.1.2",
+    "vite": "8.4.6"
+  }
+}
