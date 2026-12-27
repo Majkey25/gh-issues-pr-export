@@ -14,6 +14,27 @@ from export_issues_prs import MAX_MANIFEST_LINE_CHARS, export_path, process_repo
 
 
 class ExportBoundaryTest(unittest.TestCase):
+    def test_related_issues_include_fix_and_exclude_misspellings_and_other_repos(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = root / "raw/fixture_repo"
+            raw.mkdir(parents=True)
+            (raw / "issues.json").write_text(json.dumps([{"number": n} for n in range(1, 6)]), encoding="utf-8")
+            body = "Fix #1. Fixes #2. Fixed Fixture/repo#3. Fix other/repo#4. Fixe #5."
+            (raw / "prs.json").write_text(json.dumps([{"number": 6, "body": body}]), encoding="utf-8")
+            comments = raw / "issue_comments"
+            comments.mkdir()
+            (comments / "ISSUE-1.json").write_text('[{"body":"Checked locally."}]', encoding="utf-8")
+
+            process_repo("fixture/repo", root / "raw", root / "out", None)
+            output = root / "out/fixture_repo"
+            markdown = (output / "prs/PR-6.md").read_text(encoding="utf-8")
+            section = markdown.split("## Related Issues\n", 1)[1].split("## Comments", 1)[0].strip()
+            self.assertEqual(section, "\n".join(
+                f"- [Issue #{n}](https://github.com/fixture/repo/issues/{n})" for n in (1, 2, 3)
+            ))
+            self.assertIn("Checked locally.", (output / "issues/ISSUE-1.md").read_text(encoding="utf-8"))
+
     def test_repeat_export_preserves_unchanged_files_and_updates_same_size_edits(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

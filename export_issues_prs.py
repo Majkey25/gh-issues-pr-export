@@ -70,7 +70,7 @@ PR_CONTEXT_PATTERN = re.compile(
 PR_URL_PATTERN_TEMPLATE = r"https?://github\.com/{owner}/{repo}/pull/(?P<num>\d+)"
 
 ISSUE_FIX_PATTERN = re.compile(
-    r"(?i)\b(?:fixe[sd]?|close[sd]?|resolve[sd]?)\s+(?:(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+))?#(?P<num>\d+)"
+    r"(?i)\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s+(?:(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+))?#(?P<num>\d+)"
 )
 
 
