@@ -13,6 +13,8 @@ export interface Repository { owner: string; repo: string }
 export interface Item {
   number: number;
   pull_request?: unknown;
+  comments?: number;
+  review_comments?: number;
   title?: string;
   body?: string | null;
   html_url?: string;
@@ -173,17 +175,27 @@ async function fetchExportData(
   const issues = allIssues.filter(issue => !issue.pull_request);
   const commentMaps: CommentMaps = { issueComments: {}, prIssueComments: {}, prReviewComments: {} };
   if (includeComments) {
+    // GitHub lists PR discussions with issues. Inline reviews have a separate count.
+    const emptyDiscussions = new Set(allIssues.filter(item => item.comments === 0).map(item => item.number));
     const tasks = [
-      ...issues.map(({ number }) => ({ number, map: commentMaps.issueComments, kind: "issues", label: `Issue #${number} comments` })),
-      ...prs.map(({ number }) => ({ number, map: commentMaps.prIssueComments, kind: "issues", label: `PR #${number} comments` })),
-      ...prs.map(({ number }) => ({ number, map: commentMaps.prReviewComments, kind: "pulls", label: `PR #${number} review comments` })),
+      ...issues.map(({ number, comments }) => ({
+        number, map: commentMaps.issueComments, kind: "issues", label: `Issue #${number} comments`, empty: comments === 0,
+      })),
+      ...prs.map(({ number, comments }) => ({
+        number, map: commentMaps.prIssueComments, kind: "issues", label: `PR #${number} comments`,
+        empty: emptyDiscussions.has(number) && (comments === undefined || comments === 0),
+      })),
+      ...prs.map(({ number, review_comments }) => ({
+        number, map: commentMaps.prReviewComments, kind: "pulls", label: `PR #${number} review comments`,
+        empty: review_comments === 0,
+      })),
     ];
     let next = 0, done = 0, failed = false;
     async function run() {
       while (!failed && next < tasks.length) {
-        const { map, number, kind, label } = tasks[next++];
+        const { map, number, kind, label, empty } = tasks[next++];
         try {
-          map[number] = await list<Comment>(`/${kind}/${number}/comments`, label);
+          map[number] = empty ? [] : await list<Comment>(`/${kind}/${number}/comments`, label);
         } catch (error) {
           failed = true;
           throw error;

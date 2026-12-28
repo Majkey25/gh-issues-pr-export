@@ -19,6 +19,47 @@ from export_issues_prs import fetch_repo, main, process_repo
 
 
 class ExportFetchTest(unittest.TestCase):
+    def test_only_confirmed_empty_discussions_skip_gh_and_replace_stale_comments(self) -> None:
+        responses = {
+            "issues": [
+                {"number": 1, "comments": 0},
+                {"number": 2, "comments": 0, "pull_request": {}},
+                {"number": 3, "comments": 1, "pull_request": {}},
+                {"number": 4, "comments": False},
+                {"number": 5},
+            ],
+            "pulls": [{"number": 2}, {"number": 3, "comments": 0, "review_comments": 0}],
+            "issues/3/comments": [{"body": "discussion"}],
+            "issues/4/comments": [{"body": "unreliable count"}],
+            "issues/5/comments": [{"body": "unknown count"}],
+            "pulls/2/comments": [{"body": "inline review"}],
+        }
+
+        def fake_gh(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
+            endpoint = args[4].removeprefix("repos/fixture/repo/")
+            stdout.write(json.dumps(responses.pop(endpoint)).encode())
+
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", side_effect=fake_gh):
+            root = Path(directory)
+            raw = root / "raw/fixture_repo"
+            stale = [
+                raw / "issue_comments/ISSUE-1.json",
+                raw / "pr_issue_comments/PR-2.json",
+                raw / "pr_review_comments/PR-3.json",
+            ]
+            for path in stale:
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b'[{"body":"stale"}]')
+            fetch_repo("fixture/repo", root / "raw")
+            self.assertFalse(responses)
+            for path in stale:
+                self.assertEqual([], json.loads(path.read_bytes()))
+            process_repo("fixture/repo", root / "raw", root / "out", None)
+            out = root / "out/fixture_repo"
+            self.assertIn("_No comments_", (out / "issues/ISSUE-1.md").read_text(encoding="utf-8"))
+            self.assertIn("inline review", (out / "prs/PR-2.md").read_text(encoding="utf-8"))
+            self.assertIn("discussion", (out / "prs/PR-3.md").read_text(encoding="utf-8"))
+
     def test_interrupted_publication_blocks_offline_regeneration_until_retry(self) -> None:
         def empty_list(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
             stdout.write(b"[]")

@@ -23,9 +23,9 @@ function app(t, transport) {
 }
 
 test('aggregate response and row budgets cancel exports and reset on retry', async t => {
+  const instance = app(t, path => response(path.endsWith('/issues') || path.endsWith('/pulls')
+    ? [{ number: 1, title: 'budget fixture' }] : { name: 'example' }));
   for (const limit of ['maxExportBytes = 40', 'maxExportRows = 1']) {
-    const instance = app(t, path => response(path.endsWith('/issues') || path.endsWith('/pulls')
-      ? [{ number: 1, title: 'budget fixture' }] : { name: 'example' }));
     const [key, value] = limit.split(' = ');
     CONFIG[key] = Number(value);
     await instance.run();
@@ -93,6 +93,31 @@ test('list failure cancels its sibling and a fresh retry succeeds', async t => {
   assert.notEqual(signals.at(-1), previousSignal);
   assert.equal(instance.state.summary.issues, 1);
   assert.equal(instance.state.status, 'Preview ready.');
+});
+
+test('only explicit zero counts skip comment requests and empty lists still reach the archive', async t => {
+  const requests = [];
+  const instance = app(t, path => {
+    if (path.endsWith('/issues')) return response([
+      { number: 1, comments: 0 }, { number: 2, comments: false }, { number: 3 },
+      { number: 4, comments: 0, pull_request: {} }, { number: 5, comments: 0, pull_request: {} },
+    ]);
+    if (path.endsWith('/pulls')) return response([{ number: 4 }, { number: 5, comments: 1, review_comments: 0 }]);
+    if (!path.endsWith('/comments')) return response({ name: 'example' });
+    requests.push(path.replace('/repos/fixture/example/', ''));
+    return response([{ body: path }]);
+  });
+  instance.request.includeComments = true;
+  const save = t.mock.fn();
+  await instance.run(save);
+  assert.equal(instance.state.error, false, instance.state.status);
+  assert.deepEqual(requests.sort(), ['issues/2/comments', 'issues/3/comments', 'issues/5/comments', 'pulls/4/comments']);
+  const { commentMaps } = save.mock.calls[0].arguments[0];
+  assert.deepEqual(commentMaps.issueComments[1], []);
+  assert.deepEqual(commentMaps.prIssueComments[4], []);
+  assert.deepEqual(commentMaps.prReviewComments[5], []);
+  assert.deepEqual(instance.state.summary, { issues: 3, prs: 2, comments: 4 });
+  assert.equal(instance.state.progress, 100);
 });
 
 test('a comment failure aborts active workers without starting queued work', async t => {
