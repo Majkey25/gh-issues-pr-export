@@ -120,6 +120,25 @@ test('only explicit zero counts skip comment requests and empty lists still reac
   assert.equal(instance.state.progress, 100);
 });
 
+test('conflicting counts for a PR repeated across issue pages cannot erase its discussion', async t => {
+  let page = 0;
+  const instance = app(t, path => {
+    if (path.endsWith('/issues')) {
+      if (++page === 2) return response([{ number: 1, pull_request: {}, comments: 1 }]);
+      return response(Array.from({ length: 100 }, (_, i) => ({ number: i + 1, pull_request: {}, comments: 0 })));
+    }
+    if (path.endsWith('/pulls')) return response([{ number: 1, review_comments: 0 }]);
+    if (path.endsWith('/issues/1/comments')) return response([{ body: 'discussion' }]);
+    return response({ name: 'example' });
+  });
+  instance.request.includeComments = true;
+  const save = t.mock.fn();
+  await instance.run(save);
+  assert.equal(page, 2);
+  assert.equal(save.mock.calls.length, 0);
+  assert.match(instance.state.status, /duplicate issue or pull request number/i);
+});
+
 test('a comment failure aborts active workers without starting queued work', async t => {
   let commentRequests = 0, aborted = 0;
   const instance = app(t, (path, signal) => {

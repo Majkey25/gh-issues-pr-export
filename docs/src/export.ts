@@ -169,8 +169,18 @@ async function fetchExportData(
     list<Item>("/issues?state=all", "Issues"),
     list<Item>("/pulls?state=all", "Pull requests"),
   ]);
-  if ([...allIssues, ...prs].some(item => !Number.isSafeInteger(item.number) || item.number < 1)) {
-    throw new Error("GitHub returned an invalid issue or pull request number.");
+  // PRs belong in both lists, but a repeated row within one list can carry stale counts.
+  for (const items of [allIssues, prs]) {
+    const seen = new Set<number>();
+    for (const { number } of items) {
+      if (!Number.isSafeInteger(number) || number < 1) {
+        throw new Error("GitHub returned an invalid issue or pull request number.");
+      }
+      if (seen.has(number)) {
+        throw new Error("GitHub returned a duplicate issue or pull request number. Retry the export.");
+      }
+      seen.add(number);
+    }
   }
   const issues = allIssues.filter(issue => !issue.pull_request);
   const commentMaps: CommentMaps = { issueComments: {}, prIssueComments: {}, prReviewComments: {} };

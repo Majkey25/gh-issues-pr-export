@@ -60,6 +60,19 @@ class ExportFetchTest(unittest.TestCase):
             self.assertIn("inline review", (out / "prs/PR-2.md").read_text(encoding="utf-8"))
             self.assertIn("discussion", (out / "prs/PR-3.md").read_text(encoding="utf-8"))
 
+    def test_conflicting_pr_counts_leave_previous_discussion_intact(self) -> None:
+        def fake_gh(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
+            stdout.write(b'[{"number":1,"pull_request":{},"comments":0},{"number":1,"pull_request":{},"comments":1}]')
+
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", side_effect=fake_gh):
+            root = Path(directory)
+            saved = root / "fixture_repo/pr_issue_comments/PR-1.json"
+            saved.parent.mkdir(parents=True)
+            saved.write_bytes(b'[{"body":"discussion"}]')
+            with self.assertRaisesRegex(ValueError, "Duplicate issue or PR number"):
+                fetch_repo("fixture/repo", root)
+            self.assertEqual(saved.read_bytes(), b'[{"body":"discussion"}]')
+
     def test_interrupted_publication_blocks_offline_regeneration_until_retry(self) -> None:
         def empty_list(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
             stdout.write(b"[]")
