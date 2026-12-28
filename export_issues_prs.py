@@ -728,13 +728,19 @@ def fetch_repo(repo: str, raw_root: Path) -> None:
     with tempfile.TemporaryDirectory(dir=raw_root) as directory:
         staged: list[tuple[Path, Path]] = []
 
-        def fetch(endpoint: str, relative: str, *, comments: bool = False) -> list[dict[str, Any]]:
+        def fetch(
+            endpoint: str, relative: str, *, comments: bool = False, empty: bool = False,
+        ) -> list[dict[str, Any]]:
             target = export_path(raw_dir, relative)
             args = ["gh", "api", "-X", "GET", f"repos/{repo}/{endpoint}", "-f", "per_page=100", "--paginate"]
             if not comments:
                 args.extend(["-f", "state=all"])
             with tempfile.NamedTemporaryFile(dir=directory, suffix=f"-{target.name}", delete=False) as stream:
-                subprocess.run(args, stdout=stream, check=True)
+                if empty:
+                    # Publish an empty snapshot too, replacing any previously downloaded comments.
+                    stream.write(b"[]")
+                else:
+                    subprocess.run(args, stdout=stream, check=True)
             path = Path(stream.name)
             rows = load_rows(path, comments=comments)
             staged.append((path, target))
@@ -744,16 +750,32 @@ def fetch_repo(repo: str, raw_root: Path) -> None:
         issues = fetch("issues", "issues.json")
         print(f"==> Fetching PRs for {repo}", flush=True)
         prs = fetch("pulls", "prs.json")
+
+        # The issues list includes PR discussions. Never infer zero from an absent or invalid count.
+        def is_zero(count: object) -> bool:
+            return type(count) is int and count == 0
+
+        empty_discussions = {row["number"] for row in issues if is_zero(row.get("comments"))}
         print(f"==> Fetching issue comments for {repo}", flush=True)
         for issue in issues:
             if "pull_request" not in issue:
                 number = issue["number"]
-                fetch(f"issues/{number}/comments", f"issue_comments/ISSUE-{number}.json", comments=True)
+                fetch(
+                    f"issues/{number}/comments", f"issue_comments/ISSUE-{number}.json",
+                    comments=True, empty=number in empty_discussions,
+                )
         print(f"==> Fetching PR comments for {repo}", flush=True)
         for pr in prs:
             number = pr["number"]
-            fetch(f"issues/{number}/comments", f"pr_issue_comments/PR-{number}.json", comments=True)
-            fetch(f"pulls/{number}/comments", f"pr_review_comments/PR-{number}.json", comments=True)
+            empty = number in empty_discussions and ("comments" not in pr or is_zero(pr["comments"]))
+            fetch(
+                f"issues/{number}/comments", f"pr_issue_comments/PR-{number}.json",
+                comments=True, empty=empty,
+            )
+            fetch(
+                f"pulls/{number}/comments", f"pr_review_comments/PR-{number}.json",
+                comments=True, empty=is_zero(pr.get("review_comments")),
+            )
 
         # A stopped multi-file replacement must not look like a complete offline snapshot.
         for folder in ("issue_comments", "pr_issue_comments", "pr_review_comments"):

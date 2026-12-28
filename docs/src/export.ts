@@ -13,6 +13,8 @@ export interface Repository { owner: string; repo: string }
 export interface Item {
   number: number;
   pull_request?: unknown;
+  comments?: number;
+  review_comments?: number;
   title?: string;
   body?: string | null;
   html_url?: string;
@@ -167,23 +169,72 @@ async function fetchExportData(
     list<Item>("/issues?state=all", "Issues"),
     list<Item>("/pulls?state=all", "Pull requests"),
   ]);
-  if ([...allIssues, ...prs].some(item => !Number.isSafeInteger(item.number) || item.number < 1)) {
-    throw new Error("GitHub returned an invalid issue or pull request number.");
+  // PRs belong in both lists, but a repeated row within one list can carry stale counts.
+  const repeated = new Set<number>();
+  for (const items of [allIssues, prs]) {
+    const seen = new Set<number>();
+    for (const { number } of items) {
+      if (!Number.isSafeInteger(number) || number < 1) {
+        throw new Error("GitHub returned an invalid issue or pull request number.");
+      }
+      if (!includeComments) continue;
+      if (seen.has(number)) repeated.add(number);
+      seen.add(number);
+    }
   }
   const issues = allIssues.filter(issue => !issue.pull_request);
   const commentMaps: CommentMaps = { issueComments: {}, prIssueComments: {}, prReviewComments: {} };
   if (includeComments) {
+    const expectedDiscussions = new Map<number, number>();
+    const expectedReviews = new Map<number, number>();
+    if (repeated.size) {
+      function recordCount(counts: Map<number, number>, number: number, count?: number) {
+        if (typeof count === "number" && Number.isSafeInteger(count) && count > (counts.get(number) ?? 0)) {
+          counts.set(number, count);
+        }
+      }
+      for (const items of [allIssues, prs]) {
+        for (const { number, comments, review_comments } of items) {
+          if (!repeated.has(number)) continue;
+          recordCount(expectedDiscussions, number, comments);
+          recordCount(expectedReviews, number, review_comments);
+        }
+      }
+    }
+    // Keep the original archive rows, but allow only one worker to write each comment list.
+    const distinct = (items: Item[]) => repeated.size
+      ? [...new Map(items.map(item => [item.number, item])).values()]
+      : items;
+    const commentPRs = distinct(prs);
+    // GitHub lists PR discussions with issues. Inline reviews have a separate count.
+    const emptyDiscussions = new Set(allIssues.filter(item => item.comments === 0).map(item => item.number));
     const tasks = [
-      ...issues.map(({ number }) => ({ number, map: commentMaps.issueComments, kind: "issues", label: `Issue #${number} comments` })),
-      ...prs.map(({ number }) => ({ number, map: commentMaps.prIssueComments, kind: "issues", label: `PR #${number} comments` })),
-      ...prs.map(({ number }) => ({ number, map: commentMaps.prReviewComments, kind: "pulls", label: `PR #${number} review comments` })),
+      ...distinct(issues).map(({ number, comments }) => ({
+        number, map: commentMaps.issueComments, kind: "issues", label: `Issue #${number} comments`, empty: comments === 0,
+      })),
+      ...commentPRs.map(({ number, comments }) => ({
+        number, map: commentMaps.prIssueComments, kind: "issues", label: `PR #${number} comments`,
+        empty: emptyDiscussions.has(number) && (comments === undefined || comments === 0),
+      })),
+      ...commentPRs.map(({ number, review_comments }) => ({
+        number, map: commentMaps.prReviewComments, kind: "pulls", label: `PR #${number} review comments`,
+        empty: review_comments === 0,
+      })),
     ];
     let next = 0, done = 0, failed = false;
     async function run() {
       while (!failed && next < tasks.length) {
-        const { map, number, kind, label } = tasks[next++];
+        const { map, number, kind, label, empty } = tasks[next++];
         try {
-          map[number] = await list<Comment>(`/${kind}/${number}/comments`, label);
+          const path = `/${kind}/${number}/comments`;
+          const duplicate = repeated.has(number);
+          const rows = empty && !duplicate ? [] : await list<Comment>(path, label);
+          if (failed || signal.aborted) return;
+          // Recheck a short list once. A later snapshot can also reflect deletions.
+          const expected = kind === "issues" ? expectedDiscussions : expectedReviews;
+          map[number] = duplicate && rows.length < (expected.get(number) ?? 0)
+            ? await list<Comment>(path, label)
+            : rows;
         } catch (error) {
           failed = true;
           throw error;
