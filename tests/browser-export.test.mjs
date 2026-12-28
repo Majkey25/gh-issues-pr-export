@@ -174,6 +174,33 @@ test('a late empty issue page cannot overwrite a repeated issue’s current disc
   assert.equal(instance.state.progress, 100);
 });
 
+for (const { name, counts, latest } of [
+  { name: 'includes the full discussion', counts: [1, 2], latest: [{ body: 'A' }, { body: 'B' }] },
+  { name: 'respects a later deletion', counts: [2, 1], latest: [] },
+]) {
+  test(`one recheck of a short discussion on repeated issue pages ${name}`, async t => {
+    let page = 0, requests = 0;
+    const instance = app(t, path => {
+      if (path.endsWith('/issues')) {
+        if (++page === 2) return response([{ number: 1, comments: counts[1] }]);
+        return response(Array.from({ length: 100 }, (_, i) => ({ number: i + 1, comments: i ? 0 : counts[0] })));
+      }
+      if (path.endsWith('/pulls')) return response([]);
+      if (path.endsWith('/issues/1/comments')) return response(++requests === 1 ? [{ body: 'A' }] : latest);
+      return response({ name: 'example' });
+    });
+    instance.request.includeComments = true;
+    const save = t.mock.fn();
+    await instance.run(save);
+    assert.equal(instance.state.error, false, instance.state.status);
+    const { issues, commentMaps } = save.mock.calls[0].arguments[0];
+    assert.deepEqual(commentMaps.issueComments[1], latest);
+    assert.deepEqual(issues.filter(row => row.number === 1).map(row => row.comments), counts);
+    assert.equal(requests, 2);
+    assert.deepEqual(instance.state.summary, { issues: 101, prs: 0, comments: latest.length });
+  });
+}
+
 test('repeated PR rows share one discussion and one review request and keep archive order', async t => {
   const requests = [];
   const instance = app(t, path => {

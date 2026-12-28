@@ -185,14 +185,19 @@ async function fetchExportData(
   const issues = allIssues.filter(issue => !issue.pull_request);
   const commentMaps: CommentMaps = { issueComments: {}, prIssueComments: {}, prReviewComments: {} };
   if (includeComments) {
-    const expectedDiscussions = new Set<number>();
-    const expectedReviews = new Set<number>();
+    const expectedDiscussions = new Map<number, number>();
+    const expectedReviews = new Map<number, number>();
     if (repeated.size) {
+      function recordCount(counts: Map<number, number>, number: number, count?: number) {
+        if (typeof count === "number" && Number.isSafeInteger(count) && count > (counts.get(number) ?? 0)) {
+          counts.set(number, count);
+        }
+      }
       for (const items of [allIssues, prs]) {
         for (const { number, comments, review_comments } of items) {
           if (!repeated.has(number)) continue;
-          if (typeof comments === "number" && comments > 0) expectedDiscussions.add(number);
-          if (typeof review_comments === "number" && review_comments > 0) expectedReviews.add(number);
+          recordCount(expectedDiscussions, number, comments);
+          recordCount(expectedReviews, number, review_comments);
         }
       }
     }
@@ -225,9 +230,9 @@ async function fetchExportData(
           const duplicate = repeated.has(number);
           const rows = empty && !duplicate ? [] : await list<Comment>(path, label);
           if (failed || signal.aborted) return;
-          // A shifting page can report a new comment after an earlier empty snapshot.
+          // Recheck a short list once. A later snapshot can also reflect deletions.
           const expected = kind === "issues" ? expectedDiscussions : expectedReviews;
-          map[number] = duplicate && !rows.length && expected.has(number)
+          map[number] = duplicate && rows.length < (expected.get(number) ?? 0)
             ? await list<Comment>(path, label)
             : rows;
         } catch (error) {
