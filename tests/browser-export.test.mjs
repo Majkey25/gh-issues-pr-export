@@ -129,14 +129,18 @@ test('conflicting counts for a PR repeated across issue pages cannot erase its d
     }
     if (path.endsWith('/pulls')) return response([{ number: 1, review_comments: 0 }]);
     if (path.endsWith('/issues/1/comments')) return response([{ body: 'discussion' }]);
+    if (path.endsWith('/pulls/1/comments')) return response([]);
     return response({ name: 'example' });
   });
   instance.request.includeComments = true;
   const save = t.mock.fn();
   await instance.run(save);
   assert.equal(page, 2);
-  assert.equal(save.mock.calls.length, 0);
-  assert.match(instance.state.status, /duplicate issue or pull request number/i);
+  assert.equal(instance.state.error, false, instance.state.status);
+  assert.equal(save.mock.calls.length, 1);
+  const { commentMaps } = save.mock.calls[0].arguments[0];
+  assert.deepEqual(commentMaps.prIssueComments[1], [{ body: 'discussion' }]);
+  assert.equal(instance.state.summary.comments, 1);
 });
 
 test('a comment failure aborts active workers without starting queued work', async t => {

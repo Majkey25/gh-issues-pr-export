@@ -170,15 +170,15 @@ async function fetchExportData(
     list<Item>("/pulls?state=all", "Pull requests"),
   ]);
   // PRs belong in both lists, but a repeated row within one list can carry stale counts.
+  const repeated = new Set<number>();
   for (const items of [allIssues, prs]) {
     const seen = new Set<number>();
     for (const { number } of items) {
       if (!Number.isSafeInteger(number) || number < 1) {
         throw new Error("GitHub returned an invalid issue or pull request number.");
       }
-      if (seen.has(number)) {
-        throw new Error("GitHub returned a duplicate issue or pull request number. Retry the export.");
-      }
+      if (!includeComments) continue;
+      if (seen.has(number)) repeated.add(number);
       seen.add(number);
     }
   }
@@ -205,7 +205,7 @@ async function fetchExportData(
       while (!failed && next < tasks.length) {
         const { map, number, kind, label, empty } = tasks[next++];
         try {
-          map[number] = empty ? [] : await list<Comment>(`/${kind}/${number}/comments`, label);
+          map[number] = empty && !repeated.has(number) ? [] : await list<Comment>(`/${kind}/${number}/comments`, label);
         } catch (error) {
           failed = true;
           throw error;
