@@ -185,17 +185,33 @@ async function fetchExportData(
   const issues = allIssues.filter(issue => !issue.pull_request);
   const commentMaps: CommentMaps = { issueComments: {}, prIssueComments: {}, prReviewComments: {} };
   if (includeComments) {
+    const expectedDiscussions = new Set<number>();
+    const expectedReviews = new Set<number>();
+    if (repeated.size) {
+      for (const items of [allIssues, prs]) {
+        for (const { number, comments, review_comments } of items) {
+          if (!repeated.has(number)) continue;
+          if (typeof comments === "number" && comments > 0) expectedDiscussions.add(number);
+          if (typeof review_comments === "number" && review_comments > 0) expectedReviews.add(number);
+        }
+      }
+    }
+    // Keep the original archive rows, but allow only one worker to write each comment list.
+    const distinct = (items: Item[]) => repeated.size
+      ? [...new Map(items.map(item => [item.number, item])).values()]
+      : items;
+    const commentPRs = distinct(prs);
     // GitHub lists PR discussions with issues. Inline reviews have a separate count.
     const emptyDiscussions = new Set(allIssues.filter(item => item.comments === 0).map(item => item.number));
     const tasks = [
-      ...issues.map(({ number, comments }) => ({
+      ...distinct(issues).map(({ number, comments }) => ({
         number, map: commentMaps.issueComments, kind: "issues", label: `Issue #${number} comments`, empty: comments === 0,
       })),
-      ...prs.map(({ number, comments }) => ({
+      ...commentPRs.map(({ number, comments }) => ({
         number, map: commentMaps.prIssueComments, kind: "issues", label: `PR #${number} comments`,
         empty: emptyDiscussions.has(number) && (comments === undefined || comments === 0),
       })),
-      ...prs.map(({ number, review_comments }) => ({
+      ...commentPRs.map(({ number, review_comments }) => ({
         number, map: commentMaps.prReviewComments, kind: "pulls", label: `PR #${number} review comments`,
         empty: review_comments === 0,
       })),
@@ -205,7 +221,15 @@ async function fetchExportData(
       while (!failed && next < tasks.length) {
         const { map, number, kind, label, empty } = tasks[next++];
         try {
-          map[number] = empty && !repeated.has(number) ? [] : await list<Comment>(`/${kind}/${number}/comments`, label);
+          const path = `/${kind}/${number}/comments`;
+          const duplicate = repeated.has(number);
+          const rows = empty && !duplicate ? [] : await list<Comment>(path, label);
+          if (failed || signal.aborted) return;
+          // A shifting page can report a new comment after an earlier empty snapshot.
+          const expected = kind === "issues" ? expectedDiscussions : expectedReviews;
+          map[number] = duplicate && !rows.length && expected.has(number)
+            ? await list<Comment>(path, label)
+            : rows;
         } catch (error) {
           failed = true;
           throw error;

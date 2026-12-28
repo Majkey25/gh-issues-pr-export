@@ -143,6 +143,62 @@ test('conflicting counts for a PR repeated across issue pages cannot erase its d
   assert.equal(instance.state.summary.comments, 1);
 });
 
+test('a late empty issue page cannot overwrite a repeated issue’s current discussion', async t => {
+  const delayed = Promise.withResolvers();
+  let page = 0, requests = 0;
+  const instance = app(t, path => {
+    if (path.endsWith('/issues')) {
+      if (++page === 2) return response([{ number: 1, comments: 1 }]);
+      return response(Array.from({ length: 100 }, (_, i) => ({ number: i + 1, comments: 0 })));
+    }
+    if (path.endsWith('/pulls')) return response([]);
+    if (path.endsWith('/issues/1/comments')) {
+      return ++requests === 1 ? delayed.promise : response([{ body: 'current' }]);
+    }
+    return response({ name: 'example' });
+  });
+  instance.request.includeComments = true;
+  const save = t.mock.fn();
+  const running = instance.run(save);
+  await turn();
+  const inFlight = requests;
+  delayed.resolve(response([]));
+  await running;
+  assert.equal(instance.state.error, false, instance.state.status);
+  const { issues, commentMaps } = save.mock.calls[0].arguments[0];
+  assert.deepEqual(commentMaps.issueComments[1], [{ body: 'current' }]);
+  assert.equal(inFlight, 1);
+  assert.equal(requests, 2);
+  assert.equal(issues.length, 101);
+  assert.deepEqual(instance.state.summary, { issues: 101, prs: 0, comments: 1 });
+  assert.equal(instance.state.progress, 100);
+});
+
+test('repeated PR rows share one discussion and one review request and keep archive order', async t => {
+  const requests = [];
+  const instance = app(t, path => {
+    if (path.endsWith('/issues')) return response([{ number: 2, pull_request: {}, comments: 1 }]);
+    if (path.endsWith('/pulls')) return response([
+      { number: 2, title: 'first', review_comments: 0 },
+      { number: 2, title: 'second', review_comments: 1 },
+    ]);
+    if (!path.endsWith('/comments')) return response({ name: 'example' });
+    requests.push(path.replace('/repos/fixture/example/', ''));
+    return response([{ body: path.includes('/issues/') ? 'discussion' : 'review' }]);
+  });
+  instance.request.includeComments = true;
+  const save = t.mock.fn();
+  await instance.run(save);
+  assert.equal(instance.state.error, false, instance.state.status);
+  assert.deepEqual(requests.sort(), ['issues/2/comments', 'pulls/2/comments']);
+  const { prs, commentMaps } = save.mock.calls[0].arguments[0];
+  assert.deepEqual(prs.map(pr => pr.title), ['first', 'second']);
+  assert.deepEqual(commentMaps.prIssueComments[2], [{ body: 'discussion' }]);
+  assert.deepEqual(commentMaps.prReviewComments[2], [{ body: 'review' }]);
+  assert.deepEqual(instance.state.summary, { issues: 0, prs: 2, comments: 2 });
+  assert.equal(instance.state.progress, 100);
+});
+
 test('a comment failure aborts active workers without starting queued work', async t => {
   let commentRequests = 0, aborted = 0;
   const instance = app(t, (path, signal) => {
