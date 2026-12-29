@@ -780,14 +780,22 @@ def _batch_discussions(
         grouped[number].append(row)
 
     # A deletion can shift a row across pages. A later reply could then hide the
-    # missing row from a count check. Recheck timestamp ties as GitHub uses seconds.
+    # missing row from a count check. A reply older than an update we had already
+    # seen when listing this issue cannot be new. Later pages cannot prove that.
     if len(comments) > 100:
+        latest_update = ""
+        timestamp = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
         for issue in issues:
             number = issue["number"]
             updated = issue.get("updated_at")
+            if not isinstance(updated, str) or not timestamp.fullmatch(updated):
+                if grouped[number]:
+                    del grouped[number]
+                continue
+            latest_update = max(latest_update, updated)
             for comment in grouped[number]:
                 created = comment.get("created_at")
-                if not isinstance(created, str) or not isinstance(updated, str) or created >= updated:
+                if not isinstance(created, str) or not timestamp.fullmatch(created) or created >= latest_update:
                     del grouped[number]
                     break
 

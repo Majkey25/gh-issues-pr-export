@@ -137,6 +137,9 @@ class ExportFetchTest(unittest.TestCase):
                      "created_at": "2026-01-03T00:00:00Z", "body": "later"})
         rows[0]["created_at"] = issues[0]["updated_at"]
         del rows[1]["created_at"]
+        # This tie predates the first listed update. It cannot be a new reply.
+        issues[2]["updated_at"] = rows[2]["created_at"]
+        issues[3]["updated_at"] = "unknown"
 
         def fake_gh(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
             stdout.write(json.dumps(rows).encode())
@@ -144,7 +147,7 @@ class ExportFetchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", side_effect=fake_gh):
             grouped = _batch_discussions("fixture/repo", issues, [], Path(directory))
             assert grouped is not None
-            self.assertEqual(set(range(3, 101)), set(grouped))
+            self.assertEqual(set(range(3, 101)) - {4}, set(grouped))
 
     def test_batch_ignores_discussions_opened_after_the_issue_list(self) -> None:
         issues = [{"number": n, "comments": 1} for n in range(1, 9)]
