@@ -46,6 +46,7 @@ MAX_MANIFEST_LINE_CHARS = 64 * 1024
 DOWNLOAD_TIMEOUT = 30
 EXPORT_TIMEOUT = 15 * 60
 RAW_INCOMPLETE = ".gh-export-incomplete"
+MAX_DISCUSSION_BATCH_BYTES = 16 * 1024 * 1024
 
 # Export and recovery must skip the same examples. Closing fences can be longer than the opening fence.
 MARKDOWN_LITERALS = (
@@ -721,6 +722,62 @@ def write_pr_md(
     _stage_markdown(out_dir / f"PR-{num}.md", previous_dir, "\n".join(content))
 
 
+def _batch_discussions(
+    repo: str, issues: list[dict[str, Any]], prs: list[dict[str, Any]], directory: Path,
+) -> dict[int, list[dict[str, Any]]] | None:
+    # Bound the index and payload. Require at least eight requests and a twofold page saving.
+    if not 8 <= len(issues) <= 10_000 or len(prs) > len(issues):
+        return None
+    counts: dict[int, int] = {}
+    for issue in issues:
+        count = issue.get("comments")
+        if type(count) is not int or count < 0:
+            return None
+        counts[issue["number"]] = count
+    active = sum(bool(n) for n in counts.values())
+    if active < 8 or sum(counts.values()) > min(5_000, 100 * (active // 2)):
+        return None
+    pulls = {row["number"] for row in issues if "pull_request" in row}
+    if pulls != {pr["number"] for pr in prs} or any(
+        "comments" in pr and (type(pr["comments"]) is not int or pr["comments"] != counts[pr["number"]])
+        for pr in prs
+    ):
+        return None
+
+    api = f"https://api.github.com/repos/{repo.lower()}/issues"
+    if any("url" in row and str(row["url"]).lower() != f"{api}/{row['number']}" for row in issues):
+        return None  # Keep per-item requests for other hosts and repository redirects.
+
+    path = directory / "discussions.json"
+    args = ["gh", "api", "-X", "GET", f"repos/{repo}/issues/comments", "-f", "per_page=100", "--paginate"]
+    with path.open("wb") as stream:
+        subprocess.run(args, stdout=stream, check=True)
+    if path.stat().st_size > MAX_DISCUSSION_BATCH_BYTES:
+        return None
+
+    # Both endpoints return ascending IDs. Reject overlapping pages and ambiguous joins.
+    targets = {f"{api}/{n}": n for n in counts}
+    grouped: dict[int, list[dict[str, Any]]] = {n: [] for n in counts}
+    previous = 0
+    for row in load_rows(path, comments=True):
+        url = row.get("issue_url")
+        number = targets.get(url.lower()) if isinstance(url, str) and url.isascii() else None
+        comment_id = row.get("id")
+        if number is None or type(comment_id) is not int or comment_id <= previous:
+            raise ValueError("Invalid issue URL or comment ID in repository discussions")
+        previous = comment_id
+        kind = "pull" if number in pulls else "issues"
+        html = f"https://github.com/{repo.lower()}/{kind}/{number}#issuecomment-{comment_id}"
+        if ("url" in row and str(row["url"]).lower() != f"{api}/comments/{comment_id}") or (
+            "html_url" in row and str(row["html_url"]).lower() != html
+        ):
+            raise ValueError("Conflicting comment URLs in repository discussions")
+        grouped[number].append(row)
+
+    # Fetch changed discussions individually, including those that were initially empty.
+    return {n: rows for n, rows in grouped.items() if len(rows) == counts[n]}
+
+
 def fetch_repo(repo: str, raw_root: Path) -> None:
     slug = slugify_repo(repo)
     raw_dir = export_path(raw_root, slug)
@@ -729,20 +786,20 @@ def fetch_repo(repo: str, raw_root: Path) -> None:
         staged: list[tuple[Path, Path]] = []
 
         def fetch(
-            endpoint: str, relative: str, *, comments: bool = False, empty: bool = False,
+            endpoint: str, relative: str, *, comments: bool = False, snapshot: list[dict[str, Any]] | None = None,
         ) -> list[dict[str, Any]]:
             target = export_path(raw_dir, relative)
             args = ["gh", "api", "-X", "GET", f"repos/{repo}/{endpoint}", "-f", "per_page=100", "--paginate"]
             if not comments:
                 args.extend(["-f", "state=all"])
             with tempfile.NamedTemporaryFile(dir=directory, suffix=f"-{target.name}", delete=False) as stream:
-                if empty:
-                    # Publish an empty snapshot too, replacing any previously downloaded comments.
-                    stream.write(b"[]")
+                if snapshot is not None:
+                    # Publish empty snapshots too, replacing any previously downloaded comments.
+                    stream.write(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode())
                 else:
                     subprocess.run(args, stdout=stream, check=True)
             path = Path(stream.name)
-            rows = load_rows(path, comments=comments)
+            rows = snapshot if snapshot is not None else load_rows(path, comments=comments)
             staged.append((path, target))
             return rows
 
@@ -755,26 +812,31 @@ def fetch_repo(repo: str, raw_root: Path) -> None:
         def is_zero(count: object) -> bool:
             return type(count) is int and count == 0
 
-        empty_discussions = {row["number"] for row in issues if is_zero(row.get("comments"))}
         print(f"==> Fetching issue comments for {repo}", flush=True)
+        discussions = _batch_discussions(repo, issues, prs, Path(directory))
+        if discussions is None:
+            empty = (row["number"] for row in issues if is_zero(row.get("comments")))
+            discussions = dict.fromkeys(empty, [])
+            for pr in prs:
+                if "comments" in pr and not is_zero(pr["comments"]):
+                    discussions.pop(pr["number"], None)
         for issue in issues:
             if "pull_request" not in issue:
                 number = issue["number"]
                 fetch(
                     f"issues/{number}/comments", f"issue_comments/ISSUE-{number}.json",
-                    comments=True, empty=number in empty_discussions,
+                    comments=True, snapshot=discussions.get(number),
                 )
         print(f"==> Fetching PR comments for {repo}", flush=True)
         for pr in prs:
             number = pr["number"]
-            empty = number in empty_discussions and ("comments" not in pr or is_zero(pr["comments"]))
             fetch(
                 f"issues/{number}/comments", f"pr_issue_comments/PR-{number}.json",
-                comments=True, empty=empty,
+                comments=True, snapshot=discussions.get(number),
             )
             fetch(
                 f"pulls/{number}/comments", f"pr_review_comments/PR-{number}.json",
-                comments=True, empty=is_zero(pr.get("review_comments")),
+                comments=True, snapshot=[] if is_zero(pr.get("review_comments")) else None,
             )
 
         # A stopped multi-file replacement must not look like a complete offline snapshot.

@@ -11,14 +11,151 @@ from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from export_issues_prs import fetch_repo, main, process_repo
+from export_issues_prs import _batch_discussions, fetch_repo, main, process_repo
 
 
 class ExportFetchTest(unittest.TestCase):
+    def test_paginated_discussions_match_individual_exports(self) -> None:
+        # Interleave two pages of issues and a PR with equal timestamps. Only IDs define the tie order.
+        issues: list[dict[str, Any]] = [{"number": n, "comments": 10 + int(n == 1)} for n in range(1, 11)]
+        issues[4]["pull_request"] = {}
+        responses: dict[str, list[dict[str, Any]]] = {
+            "issues": [*issues, {"number": 11, "comments": 0}],
+            "pulls": [{"number": 5, "review_comments": 1, "body": "Fixes #2"}],
+            "pulls/5/comments": [{"body": "inline review"}],
+        }
+        comments = []
+        for i in range(101):
+            number = i % 10 + 1
+            kind = "pull" if number == 5 else "issues"
+            row = {
+                "id": 7000 + i, "issue_url": f"https://api.github.com/repos/Fixture/Repo/issues/{number}",
+                "url": f"https://api.github.com/repos/Fixture/Repo/issues/comments/{7000 + i}",
+                "html_url": f"https://github.com/Fixture/Repo/{kind}/{number}#issuecomment-{7000 + i}",
+                "body": f"discussion {number}, reply {i} (PR #5)", "created_at": "2026-01-02T03:04:05Z",
+            }
+            comments.append(row)
+            responses.setdefault(f"issues/{number}/comments", []).append(row)
+        responses["issues/comments"] = comments
+
+        def fake_gh(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
+            self.assertIn("--paginate", args)
+            self.assertIn("per_page=100", args)
+            endpoint = args[4].removeprefix("repos/fixture/repo/")
+            if endpoint == "issues/comments":
+                self.assertNotIn("state=all", args)
+            stdout.write(json.dumps(responses[endpoint]).encode())
+
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", side_effect=fake_gh) as gh:
+            root = Path(directory)
+            stale = root / "batch/raw/fixture_repo/issue_comments/ISSUE-11.json"
+            stale.parent.mkdir(parents=True)
+            stale.write_bytes(b'[{"body":"stale"}]')
+            fetch_repo("fixture/repo", root / "batch/raw")
+            self.assertEqual(4, gh.call_count)  # Two lists, one discussion batch and one inline review list.
+            self.assertEqual(b"[]", stale.read_bytes())
+            gh.reset_mock()
+            with patch("export_issues_prs._batch_discussions", return_value=None):
+                fetch_repo("fixture/repo", root / "single/raw")
+            self.assertEqual(13, gh.call_count)
+            for mode in ("batch", "single"):
+                process_repo("fixture/repo", root / mode / "raw", root / mode / "out", None)
+
+            def snapshot(mode: str) -> dict[Path, object]:
+                base = root / mode
+                return {
+                    p.relative_to(base): json.loads(p.read_bytes()) if p.suffix == ".json" else p.read_bytes()
+                    for p in base.rglob("*") if p.is_file()
+                }
+
+            self.assertEqual(snapshot("single"), snapshot("batch"))
+
+    def test_batch_skips_sparse_large_and_uncertain_snapshots(self) -> None:
+        issues: list[dict[str, Any]] = [{"number": n, "comments": 1} for n in range(1, 9)]
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run") as gh:
+            for extra in ({}, {"comments": False}, {"comments": -1}, {"comments": 500_000}, {"comments": 500}):
+                with self.subTest(extra=extra):
+                    rows = [*issues, {"number": 9, **extra}]
+                    self.assertIsNone(_batch_discussions("fixture/repo", rows, [], Path(directory)))
+            sparse = [*issues[:1], *({"number": n, "comments": 0} for n in range(2, 501))]
+            self.assertIsNone(_batch_discussions("fixture/repo", sparse, [], Path(directory)))
+            huge = [{"number": n, "comments": 1} for n in range(1, 100_001)]
+            self.assertIsNone(_batch_discussions("fixture/repo", huge, [], Path(directory)))
+            prs = [{"number": 9, "comments": 0}]
+            rows = [*issues, {"number": 9, "comments": 1, "pull_request": {}}]
+            self.assertIsNone(_batch_discussions("fixture/repo", rows, prs, Path(directory)))
+            gh.assert_not_called()
+
+            def oversized(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
+                stdout.write(b"too big to parse")
+
+            gh.side_effect = oversized
+            with patch("export_issues_prs.MAX_DISCUSSION_BATCH_BYTES", 10):
+                self.assertIsNone(_batch_discussions("fixture/repo", issues, [], Path(directory)))
+            gh.assert_called_once()
+
+    def test_batch_rechecks_changed_counts_including_new_and_deleted_comments(self) -> None:
+        responses = {
+            "issues": [{"number": n, "comments": int(n != 9)} for n in range(1, 10)],
+            "pulls": [],
+            "issues/comments": [
+                {"id": n, "issue_url": f"https://api.github.com/repos/fixture/repo/issues/{n}", "body": str(n)}
+                for n in range(2, 10)
+            ],
+            "issues/1/comments": [],
+            "issues/9/comments": [{"body": "new discussion"}],
+        }
+
+        def fake_gh(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
+            stdout.write(json.dumps(responses.pop(args[4].removeprefix("repos/fixture/repo/"))).encode())
+
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", side_effect=fake_gh):
+            fetch_repo("fixture/repo", Path(directory))
+            self.assertFalse(responses)
+            saved = Path(directory) / "fixture_repo/issue_comments"
+            self.assertEqual([], json.loads((saved / "ISSUE-1.json").read_bytes()))
+            self.assertEqual([{"body": "new discussion"}], json.loads((saved / "ISSUE-9.json").read_bytes()))
+
+    def test_failed_or_misrouted_batch_preserves_snapshot(self) -> None:
+        rows = [
+            {"id": n, "issue_url": f"https://api.github.com/repos/fixture/repo/issues/{n}", "body": str(n)}
+            for n in range(1, 9)
+        ]
+
+        def fake_gh(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
+            endpoint = args[4].removeprefix("repos/fixture/repo/")
+            if endpoint == "issues/comments":
+                if change is None:
+                    stdout.write(b'[{"body":"partial')
+                    raise subprocess.CalledProcessError(1, args)
+                stdout.write(json.dumps([*rows[:-1], {**rows[-1], **change}]).encode())
+            else:
+                data = {"issues": [{"number": n, "comments": 1} for n in range(1, 9)], "pulls": []}
+                stdout.write(json.dumps(data[endpoint]).encode())
+
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", side_effect=fake_gh):
+            root = Path(directory)
+            previous = root / "fixture_repo/issue_comments/ISSUE-8.json"
+            previous.parent.mkdir(parents=True)
+            previous.write_bytes(b'[{"body":"saved"}]')
+            for change in (
+                None, {"body": 42}, {"id": True}, {"id": 7}, {"issue_url": None},
+                {"issue_url": "https://api.github.com/repos/other/repo/issues/8"},
+                {"issue_url": "https://api.github.com/repos/fixture/repo/issues/8?other"},
+                {"issue_url": "https://api.github.com/repos/fixture/repo/issues/88"},
+                {"html_url": "https://github.com/fixture/repo/issues/1#issuecomment-8"},
+                {"url": "https://api.github.com/repos/fixture/repo/issues/comments/7"},
+            ):
+                with self.subTest(change=change):
+                    with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                        fetch_repo("fixture/repo", root)
+                    self.assertEqual([previous], [p for p in root.rglob("*") if p.is_file()])
+                    self.assertEqual(b'[{"body":"saved"}]', previous.read_bytes())
+
     def test_only_confirmed_empty_discussions_skip_gh_and_replace_stale_comments(self) -> None:
         responses = {
             "issues": [
