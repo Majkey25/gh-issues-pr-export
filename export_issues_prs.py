@@ -756,16 +756,20 @@ def _batch_discussions(
         return None
 
     # Both endpoints return ascending IDs. Reject overlapping pages and ambiguous joins.
-    targets = {f"{api}/{n}": n for n in counts}
+    target = re.compile(re.escape(api) + r"/([1-9][0-9]*)", re.ASCII | re.IGNORECASE)
     grouped: dict[int, list[dict[str, Any]]] = {n: [] for n in counts}
     previous = 0
     for row in load_rows(path, comments=True):
         url = row.get("issue_url")
-        number = targets.get(url.lower()) if isinstance(url, str) and url.isascii() else None
+        match = target.fullmatch(url) if isinstance(url, str) else None
         comment_id = row.get("id")
-        if number is None or type(comment_id) is not int or comment_id <= previous:
+        if match is None or type(comment_id) is not int or comment_id <= previous:
             raise ValueError("Invalid issue URL or comment ID in repository discussions")
         previous = comment_id
+        number = int(match[1])
+        # A new issue or PR can receive comments after we list the items to export.
+        if number not in counts:
+            continue
         kind = "pull" if number in pulls else "issues"
         html = f"https://github.com/{repo.lower()}/{kind}/{number}#issuecomment-{comment_id}"
         if ("url" in row and str(row["url"]).lower() != f"{api}/comments/{comment_id}") or (

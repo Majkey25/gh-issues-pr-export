@@ -120,6 +120,25 @@ class ExportFetchTest(unittest.TestCase):
             self.assertEqual([], json.loads((saved / "ISSUE-1.json").read_bytes()))
             self.assertEqual([{"body": "new discussion"}], json.loads((saved / "ISSUE-9.json").read_bytes()))
 
+    def test_batch_ignores_discussions_opened_after_the_issue_list(self) -> None:
+        issues = [{"number": n, "comments": 1} for n in range(1, 9)]
+        rows = [
+            {
+                "id": n, "body": str(n),
+                "issue_url": f"https://api.github.com/repos/fixture/repo/issues/{n}",
+                "url": f"https://api.github.com/repos/fixture/repo/issues/comments/{n}",
+                "html_url": f"https://github.com/fixture/repo/issues/{n}#issuecomment-{n}",
+            }
+            for n in range(1, 10)
+        ]
+
+        def fake_gh(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
+            stdout.write(json.dumps(rows).encode())
+
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", side_effect=fake_gh):
+            grouped = _batch_discussions("fixture/repo", issues, [], Path(directory))
+            self.assertEqual({row["id"]: [row] for row in rows[:-1]}, grouped)
+
     def test_failed_or_misrouted_batch_preserves_snapshot(self) -> None:
         rows = [
             {"id": n, "issue_url": f"https://api.github.com/repos/fixture/repo/issues/{n}", "body": str(n)}
@@ -146,7 +165,7 @@ class ExportFetchTest(unittest.TestCase):
                 None, {"body": 42}, {"id": True}, {"id": 7}, {"issue_url": None},
                 {"issue_url": "https://api.github.com/repos/other/repo/issues/8"},
                 {"issue_url": "https://api.github.com/repos/fixture/repo/issues/8?other"},
-                {"issue_url": "https://api.github.com/repos/fixture/repo/issues/88"},
+                {"issue_url": "https://api.github.com/repos/fixture/repo/issues/08"},
                 {"html_url": "https://github.com/fixture/repo/issues/1#issuecomment-8"},
                 {"url": "https://api.github.com/repos/fixture/repo/issues/comments/7"},
             ):
@@ -244,18 +263,24 @@ class ExportFetchTest(unittest.TestCase):
             def do_GET(self) -> None:
                 url = urlsplit(self.path)
                 path = url.path.removeprefix("/repos/fixture/repo/")
-                if path == "pulls/2/comments" and url.query == "page=2":
+                if path == "issues/comments" and url.query == "page=2":
+                    status, payload = discussion_page
+                    self.send_response(status)
+                elif path == "pulls/2/comments" and url.query == "page=2":
                     status, payload = last_page
                     self.send_response(status)
                 else:
                     payload = {
-                        "issues": b'[{"number":2,"pull_request":{}}]',
+                        "issues": json.dumps([
+                            {"number": n, "comments": 1, **({"pull_request": {}} if n == 2 else {})}
+                            for n in range(1, 9)
+                        ]).encode(),
                         "pulls": b'[{"number":2}]',
-                        "issues/2/comments": b'[{"body":"discussion"}]',
+                        "issues/comments": json.dumps(discussions[:1]).encode(),
                         "pulls/2/comments": b'[{"body":"first review"}]',
                     }[path]
                     self.send_response(200)
-                    if path == "pulls/2/comments":
+                    if path in ("issues/comments", "pulls/2/comments"):
                         self.send_header("Link", f'<{base}{url.path}?page=2>; rel="next"')
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -290,8 +315,16 @@ class ExportFetchTest(unittest.TestCase):
                 patch("sys.argv", argv), patch("export_issues_prs.get_auth_token", return_value=None),
                 patch("subprocess.run", side_effect=local_gh), redirect_stdout(StringIO()), redirect_stderr(StringIO()),
             ):
-                for last_page in ((403, b'{"message":"API rate limit exceeded"}'), (200, b'[{"body":"cut')):
-                    with self.subTest(page=last_page):
+                discussions = [
+                    {"id": n, "issue_url": f"https://api.github.com/repos/fixture/repo/issues/{n}",
+                     "body": f"discussion {n}"} for n in range(1, 9)
+                ]
+                success = (200, json.dumps(discussions[1:]).encode())
+                failure = (403, b'{"message":"API rate limit exceeded"}')
+                for discussion_page, last_page in (
+                    (failure, failure), (success, failure), (success, (200, b'[{"body":"cut')),
+                ):
+                    with self.subTest(discussion=discussion_page[0], page=last_page):
                         self.assertEqual(1, main())
                         self.assertEqual(b'[{"number":1}]', issues.read_bytes())
                         self.assertEqual([issues], list(raw.iterdir()))
@@ -299,7 +332,7 @@ class ExportFetchTest(unittest.TestCase):
                 last_page = (200, b'[{"body":"second review"}]')
                 self.assertEqual(0, main())
             markdown = (root / "out/fixture_repo/prs/PR-2.md").read_text(encoding="utf-8")
-            self.assertIn("discussion", markdown)
+            self.assertIn("discussion 2", markdown)
             self.assertLess(markdown.index("first review"), markdown.index("second review"))
             self.assertEqual(2, len(json.loads((raw / "pr_review_comments/PR-2.json").read_bytes())))
 
