@@ -759,7 +759,8 @@ def _batch_discussions(
     target = re.compile(re.escape(api) + r"/([1-9][0-9]*)", re.ASCII | re.IGNORECASE)
     grouped: dict[int, list[dict[str, Any]]] = {n: [] for n in counts}
     previous = 0
-    for row in load_rows(path, comments=True):
+    comments = load_rows(path, comments=True)
+    for row in comments:
         url = row.get("issue_url")
         match = target.fullmatch(url) if isinstance(url, str) else None
         comment_id = row.get("id")
@@ -777,6 +778,18 @@ def _batch_discussions(
         ):
             raise ValueError("Conflicting comment URLs in repository discussions")
         grouped[number].append(row)
+
+    # A deletion can shift a row across pages. A later reply could then hide the
+    # missing row from a count check. Recheck timestamp ties as GitHub uses seconds.
+    if len(comments) > 100:
+        for issue in issues:
+            number = issue["number"]
+            updated = issue.get("updated_at")
+            for comment in grouped[number]:
+                created = comment.get("created_at")
+                if not isinstance(created, str) or not isinstance(updated, str) or created >= updated:
+                    del grouped[number]
+                    break
 
     # Fetch changed discussions individually, including those that were initially empty.
     return {n: rows for n, rows in grouped.items() if len(rows) == counts[n]}

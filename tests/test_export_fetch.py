@@ -21,7 +21,10 @@ from export_issues_prs import _batch_discussions, fetch_repo, main, process_repo
 class ExportFetchTest(unittest.TestCase):
     def test_paginated_discussions_match_individual_exports(self) -> None:
         # Interleave two pages of issues and a PR with equal timestamps. Only IDs define the tie order.
-        issues: list[dict[str, Any]] = [{"number": n, "comments": 10 + int(n == 1)} for n in range(1, 11)]
+        issues: list[dict[str, Any]] = [
+            {"number": n, "comments": 10 + int(n == 1), "updated_at": "2026-01-03T00:00:00Z"}
+            for n in range(1, 11)
+        ]
         issues[4]["pull_request"] = {}
         responses: dict[str, list[dict[str, Any]]] = {
             "issues": [*issues, {"number": 11, "comments": 0}],
@@ -119,6 +122,29 @@ class ExportFetchTest(unittest.TestCase):
             saved = Path(directory) / "fixture_repo/issue_comments"
             self.assertEqual([], json.loads((saved / "ISSUE-1.json").read_bytes()))
             self.assertEqual([{"body": "new discussion"}], json.loads((saved / "ISSUE-9.json").read_bytes()))
+
+    def test_batch_rechecks_a_new_comment_that_masks_a_page_boundary_gap(self) -> None:
+        issues = [
+            {"number": n, "comments": 1, "updated_at": "2026-01-02T00:00:00Z"} for n in range(1, 102)
+        ]
+        rows = [
+            {"id": n, "issue_url": f"https://api.github.com/repos/fixture/repo/issues/{n}",
+             "created_at": "2026-01-01T00:00:00Z", "body": "original"}
+            for n in range(1, 101)
+        ]
+        # A deletion on page one shifted a row off page two, then a later reply restored its count.
+        rows.append({"id": 102, "issue_url": "https://api.github.com/repos/fixture/repo/issues/101",
+                     "created_at": "2026-01-03T00:00:00Z", "body": "later"})
+        rows[0]["created_at"] = issues[0]["updated_at"]
+        del rows[1]["created_at"]
+
+        def fake_gh(args: list[str], *, stdout: BinaryIO, check: bool) -> None:
+            stdout.write(json.dumps(rows).encode())
+
+        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run", side_effect=fake_gh):
+            grouped = _batch_discussions("fixture/repo", issues, [], Path(directory))
+            assert grouped is not None
+            self.assertEqual(set(range(3, 101)), set(grouped))
 
     def test_batch_ignores_discussions_opened_after_the_issue_list(self) -> None:
         issues = [{"number": n, "comments": 1} for n in range(1, 9)]
