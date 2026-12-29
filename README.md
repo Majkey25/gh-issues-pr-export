@@ -116,6 +116,31 @@ uv pip install -r requirements-download.txt
 ```
 
 ## Output Structure
+
+**Choose the input first.** Use `--fetch` for a fresh snapshot. To change the Markdown layout while keeping the same conversations, rerun [the exporter](export_issues_prs.py) against the saved JSON without `--fetch`.
+
+```mermaid
+flowchart TD
+    GH["GitHub via gh"] -->|With --fetch| Raw["Raw JSON snapshot"]
+    Raw --> Issues["Issues and discussion"]
+    Raw --> PRs["PRs, discussion and review comments"]
+    Issues --> Stage["Stage Markdown and assets"]
+    PRs --> Stage
+    Stage --> Out["Publish repository output"]
+    Stage --> Missing["Missing attachment report"]
+```
+
+If a PR is missing an inline comment, check `pr_review_comments/PR-<number>.json`. General conversation lives in `pr_issue_comments/`. For missing images, check `missing_attachments_<repo>.jsonl` before fetching the discussions again.
+
+Both launchers use `--fetch` to stage one repository's raw JSON under `EXPORT_RAW_ROOT`.
+If a request fails or returns invalid JSON, the previous files for that repository stay in place.
+If replacement is interrupted, rerun the launcher before regenerating Markdown from the raw files.
+Running `export_issues_prs.py` without `--fetch` uses the saved JSON.
+
+Each export prepares the Markdown, images and attachment retry list together before updating a repository.
+Unchanged Markdown keeps its modification time unless the file has multiple hard links.
+Use one writer per output folder. After a power loss or forced termination, rerun the export and check the files before sharing.
+
 ```
 export/
   OWNER_REPO/
@@ -151,7 +176,7 @@ export/missing_attachments_<repo>.jsonl
 - Image downloads accept only public HTTP(S) destinations, including redirects, and connect directly without proxy settings.
 - Downloads are limited to 25 MiB per image, 512 MiB and 1,000 images per repository or recovery run, with a 15-minute budget and 30-second socket/response limits. DNS resolution follows OS timeouts. Failed images are listed for recovery.
 - Recovery processes up to 1,000 pending rows at a time. Successful rows are removed atomically from each manifest; failures and unprocessed rows remain for another run.
-- Re-exporting an item refreshes its images and removes obsolete generated image files. Items absent from the raw input remain in the export tree; use a new output directory when sharing only current items.
+- Re-exporting an item refreshes its images, removes obsolete generated images and replaces its retry records. Items absent from the raw input keep their Markdown, images and pending retries. Use a new output directory when sharing only current items.
 - Browser exports stop at 16 MiB per API response, 64 MiB of aggregate API data or ZIP input, or 50,000 aggregate rows. Use the CLI for larger exports.
 
 ## Troubleshooting
@@ -159,12 +184,43 @@ export/missing_attachments_<repo>.jsonl
 - `ERROR: missing command: uv` -> Install `uv`.
 - `ERROR: missing command: python` -> Rerun after `uv` setup.
 - Missing images -> Run Step 3 (attachments downloader).
+- An attachment retry record exceeds 65,536 characters -> Shorten the image URL in the reported item and rerun the export. The previous report stays in place.
+- The export path redirects to another location -> Choose an output folder without links between repository or item folders.
 
 ## Contributing
 
-Browser request regression checks use Node.js 24, with no npm dependencies:
-`node --test tests/browser-export.test.mjs`. They cover parallel lists, sibling
-cancellation, retry and comment-worker failure; CI runs them on every PR.
+Anyone can contribute. See [Contributing](CONTRIBUTING.md) for the fork-and-PR process and how to check your change.
+
+
+For Python type checking, install the `attachments` extra in your virtual
+environment and run `uvx --from ty==1.0.0 ty check`.
+
+### Browser exporter
+
+The browser UI uses Solid 2 and TypeScript. A Web Worker formats Markdown and
+raw JSON, then uses a local Rust WebAssembly module to create the ZIP.
+If the browser blocks workers or WebAssembly, the app loads a local JSZip
+fallback and reuses the data it already fetched. GitHub
+Pages publishes only `dist/web`. No browser assets load from a third-party CDN.
+
+Use Node.js 24 or later, Python 3, and stable Rust with rustup. The CLI and
+crate versions of wasm-bindgen must match.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.131 --locked
+npm ci
+npm run build
+npm test
+npm run preview
+```
+
+For development, `npm run dev` builds the Rust module before starting Vite.
+Run `npm run wasm` after Rust changes. The request regressions also run
+independently with `node --test tests/browser-export.test.mjs`. The archive tests
+read the compiled ZIP output with Python to verify file names, CRCs, Markdown,
+comments, raw data, timestamps and size limits.
+
 - Open an issue for bugs or feature requests.
 - PRs are welcome. Keep changes focused and add notes in the PR description.
 

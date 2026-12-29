@@ -18,10 +18,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - run: node --test tests/browser-export.test.mjs
+      - uses: ./.github/actions/build-web
 
   quality:
     runs-on: ubuntu-latest
@@ -44,13 +41,16 @@ jobs:
           cache: pip
 
       - name: Install tools
-        run: python -m pip install ".[attachments]" build pyright ruff
+        run: python -m pip install ".[attachments]" build pyright ruff ty==1.0.0
 
       - name: Ruff check
         run: ruff check .
 
       - name: Pyright check
         run: pyright --pythonpath "$pythonLocation/bin/python" .
+
+      - name: Type check with ty
+        run: python -m ty check
 
       - name: Compile Python
         run: python -m compileall cleanup_img_ext.py download_attachments.py export_issues_prs.py

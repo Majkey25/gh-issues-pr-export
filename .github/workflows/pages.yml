@@ -6,6 +6,10 @@ on:
       - main
     paths:
       - "docs/**"
+      - ".github/actions/build-web/**"
+      - "package*.json"
+      - "vite.config.mjs"
+      - "tsconfig.json"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -30,13 +34,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/build-web
+
       - name: Configure Pages
         uses: actions/configure-pages@v6
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5
         with:
-          path: docs
+          path: dist/web
 
       - name: Deploy
         id: deployment

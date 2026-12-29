@@ -52,63 +52,7 @@
             <p>Export issues, pull requests, comments, and raw JSON as a portable ZIP.</p>
           </div>
 
-          <form id="export-form" class="export-panel">
-            <label class="field">
-              <span>Repository</span>
-              <input
-                id="repo-input"
-                name="repo"
-                autocomplete="off"
-                inputmode="url"
-                placeholder="https://github.com/OWNER/REPO or OWNER/REPO"
-              />
-              <small>Accepts GitHub URL or OWNER/REPO.</small>
-            </label>
-
-            <label class="field">
-              <span>GitHub token</span>
-              <input
-                id="token-input"
-                name="token"
-                type="password"
-                autocomplete="off"
-                placeholder="Optional"
-              />
-              <small>Required for private repos; optional for public repos. Sent directly to GitHub and kept only in this tab. Use a read-only token scoped to the repositories you need. <a href="privacy.html">Privacy and deletion</a>.</small>
-            </label>
-
-            <div class="check-row">
-              <label class="check">
-                <input id="comments-input" type="checkbox" checked />
-                <span>Include comments</span>
-              </label>
-              <label class="check">
-                <input id="raw-input" type="checkbox" checked />
-                <span>Include raw JSON</span>
-              </label>
-            </div>
-
-            <div class="export-actions">
-              <button id="download-button" class="button" type="submit">Download export ZIP</button>
-              <button id="preview-button" class="button secondary" type="button">Preview counts</button>
-            </div>
-
-            <div class="status-block">
-              <span class="status-label">Status</span>
-              <div class="status-line">
-                <span class="status-dot" aria-hidden="true"></span>
-                <p id="export-status" role="status" aria-live="polite">Ready to export.</p>
-              </div>
-              <progress id="export-progress" max="100" value="0" hidden></progress>
-            </div>
-
-            <div id="export-summary" class="export-summary" aria-label="Export counts">
-              <div><span>Issues</span><strong id="summary-issues">—</strong></div>
-              <div><span>PRs</span><strong id="summary-prs">—</strong></div>
-              <div><span>Comments</span><strong id="summary-comments">—</strong></div>
-            </div>
-            <ul id="export-log" class="export-log" aria-label="Export log"></ul>
-          </form>
+          <div id="export-root" style="display: contents"></div>
         </div>
       </section>
 
@@ -224,11 +168,6 @@ uv pip install -r requirements-download.txt
       </div>
     </footer>
 
-    <script
-      src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"
-      integrity="sha512-XMVd28F1oH/O71fzwBnV7HucLxVwtxf26XV8P4wPk26EDxuGZ91N8bsOttmnomcCD3CS5ZMRL50H0GgOHvegtg=="
-      crossorigin="anonymous"
-    ></script>
-    <script src="script.js"></script>
+    <script type="module" src="./src/app.tsx"></script>
   </body>
 </html>
